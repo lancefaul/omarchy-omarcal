@@ -488,6 +488,14 @@ TestCase {
     verify(Logic.relativeLuminance(fixed) < Logic.relativeLuminance("#cccccc"))
   }
 
+  // A mid-tone surface: black stands out more than white, so it darkens.
+  function test_ensure_contrast_picks_the_stronger_extreme_on_mid_tones() {
+    var fixed = Logic.ensureContrast("#777777", "#888888", 4.5)
+    verify(Logic.contrastRatio(fixed, "#888888") >= 4.5,
+           fixed + " is still under 4.5:1 on #888888")
+    verify(Logic.relativeLuminance(fixed) < Logic.relativeLuminance("#777777"), "lifted toward white")
+  }
+
   // It should not overshoot to pure white when a nudge is enough.
   function test_ensure_contrast_stops_when_the_threshold_is_met() {
     var fixed = Logic.ensureContrast("#2d3450", "#0B0C16", 4.5)

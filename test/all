@@ -4,6 +4,9 @@ set -uo pipefail
 cd "$(dirname "$0")/.."
 
 export QT_QPA_PLATFORM=offscreen QML_XHR_ALLOW_FILE_READ=1
+# A desktop session's gtk3 platform theme makes qmltestrunner open the display
+# and die with no output, which used to count as a pass.
+unset QT_QPA_PLATFORMTHEME
 runner=/usr/lib/qt6/bin/qmltestrunner
 [ -x "$runner" ] || { echo "qmltestrunner not found at $runner"; exit 127; }
 
@@ -13,6 +16,8 @@ for suite in tests/tst_*.qml; do
   output=$("$runner" -input "$suite" 2>&1)
   grep -E 'FAIL|Totals' <<<"$output"
   grep -q 'FAIL' <<<"$output" && status=1
+  # No Totals line means the suite never ran: that is a failure, not a pass.
+  grep -q 'Totals:' <<<"$output" || { echo "no Totals line; the suite did not run:"; head -n 5 <<<"$output"; status=1; }
 done
 
 # The helper's own suite, offline.
@@ -26,6 +31,12 @@ printf '\n== tests/lint\n'
 output=$(python3 -B -m unittest discover -s tests/lint -p 'test_*.py' 2>&1)
 tail -n 1 <<<"$output"
 grep -qE '^OK' <<<"$(tail -n 1 <<<"$output")" || { echo "$output"; status=1; }
+
+# One IPC handler across the bars, off-screen Quickshell (about 17 s).
+printf '\n== tests/ipc-owner.sh\n'
+output=$(bash tests/ipc-owner.sh 2>&1)
+grep -E 'FAIL|ALL PASSED' <<<"$output"
+grep -q 'ALL PASSED' <<<"$output" || { echo "$output"; status=1; }
 
 printf '\n'
 [ $status -eq 0 ] && echo "all suites passed" || echo "FAILURES"

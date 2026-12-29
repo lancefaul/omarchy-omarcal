@@ -399,6 +399,89 @@ class TimeZones(unittest.TestCase):
         self.assertNotIn("US/Central", names, "aliases left out")
 
 
+INVITATION = vcal(vevent(
+    "UID:invite-1", "DTSTAMP:20260101T000000Z", "SEQUENCE:4",
+    "DTSTART;TZID=America/Chicago:20260922T090000",
+    "DTEND;TZID=America/Chicago:20260922T100000", "SUMMARY:Their meeting",
+    "RRULE:FREQ=WEEKLY",
+    "ORGANIZER;CN=Boss:mailto:boss@example.com",
+    "ATTENDEE;CN=Me;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:me@example.com",
+    "ATTENDEE;CN=Sam;PARTSTAT=ACCEPTED:mailto:sam@example.com"), vevent(
+    "UID:invite-1", "DTSTAMP:20260101T000000Z",
+    "RECURRENCE-ID;TZID=America/Chicago:20260929T090000",
+    "DTSTART;TZID=America/Chicago:20260929T110000",
+    "DTEND;TZID=America/Chicago:20260929T120000", "SUMMARY:Their meeting (moved)",
+    "ORGANIZER;CN=Boss:mailto:boss@example.com",
+    "ATTENDEE;CN=Me;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:me@example.com"))
+
+
+class Invitations(unittest.TestCase):
+    def detail(self, ics, account="me@example.com"):
+        import sqlite3, tempfile
+        with tempfile.TemporaryDirectory() as folder:
+            conn = sqlite3.connect(os.path.join(folder, "c.db"))
+            conn.executescript(helper.SCHEMA)
+            conn.execute("INSERT INTO calendars(url, name, enabled, account) VALUES(?,'Cal',1,?)",
+                         (CAL, account))
+            conn.execute("INSERT INTO objects(url, calendar, ics, uid) VALUES(?,?,?,?)",
+                         (HREF, CAL, ics, "x"))
+            uid = re.search(r"UID:(\S+)", ics).group(1)
+            conn.execute("UPDATE objects SET uid=?", (uid,))
+            event = helper.event_detail(conn, uid, "")["event"]
+            conn.close()
+        return event
+
+    def test_an_invitation_knows_it_is_one(self):
+        event = self.detail(INVITATION)
+        self.assertTrue(event["invited"])
+        self.assertEqual(event["myStatus"], "NEEDS-ACTION")
+        self.assertEqual(event["me"], "me@example.com")
+
+    def test_my_own_event_is_not_an_invitation(self):
+        event = self.detail(SINGLE)   # organised by me@icloud.com, no me@ attendee
+        self.assertFalse(event["invited"])
+        event = self.detail(SINGLE, account="me@icloud.com")
+        self.assertFalse(event["invited"], "organising it is not being invited to it")
+
+    def test_replying_sets_only_my_answer(self):
+        req = {"href": HREF, "etag": '"e1"', "reply": "accepted", "me": "me@example.com"}
+        ops = helper.plan_reply(INVITATION, req)
+        self.assertEqual([(o["method"], o["ifMatch"]) for o in ops], [("PUT", '"e1"')])
+        body = unfold(ops[0]["body"])
+        mine = [l for l in body.splitlines() if "me@example.com" in l]
+        self.assertTrue(all("PARTSTAT=ACCEPTED" in l for l in mine), mine)
+        self.assertEqual(len(mine), 2, "answered on the series and on its exception")
+        self.assertNotIn("RSVP=TRUE", body, "answered, so no longer asked")
+        self.assertIn("PARTSTAT=ACCEPTED:mailto:sam@example.com", body, "Sam's answer untouched")
+        self.assertIn("SEQUENCE:4", body, "an answer is not a change to the event")
+
+    def test_a_colon_inside_quotes_does_not_split_the_line(self):
+        req = {"href": HREF, "etag": "e", "reply": "ACCEPTED", "me": "me@example.com"}
+        asked = "ATTENDEE;CN=Me;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:me@example.com"
+        for line, want in (
+            ('ATTENDEE;CN="Bob: Home";PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:me@example.com',
+             'ATTENDEE;CN="Bob: Home";PARTSTAT=ACCEPTED:mailto:me@example.com'),
+            ('ATTENDEE;SENT-BY="mailto:pa@example.com";RSVP=TRUE;EMAIL=me@example.com:/1/principal/',
+             'ATTENDEE;SENT-BY="mailto:pa@example.com";EMAIL=me@example.com;PARTSTAT=ACCEPTED:/1/principal/'),
+        ):
+            with self.subTest(line=line):
+                body = unfold(helper.plan_reply(INVITATION.replace(asked, line), req)[0]["body"])
+                self.assertEqual(body.splitlines().count(want), 2, body)
+
+    def test_a_reply_needs_an_answer_and_an_invitation(self):
+        with self.assertRaises(helper.Failure) as caught:
+            helper.plan_reply(INVITATION, {"href": HREF, "reply": "maybe", "me": "me@example.com"})
+        self.assertEqual(caught.exception.code, "usage")
+        with self.assertRaises(helper.Failure) as caught:
+            helper.plan_reply(INVITATION, {"href": HREF, "reply": "DECLINED", "me": "jo@example.com"})
+        self.assertEqual(caught.exception.code, "not-invited")
+
+    def test_the_chooser_picks_the_reply(self):
+        req = {"href": HREF, "etag": "e", "reply": "DECLINED", "me": "me@example.com"}
+        ops = helper.plan_for(INVITATION, req, False, ZONES)
+        self.assertIn("PARTSTAT=DECLINED", unfold(ops[0]["body"]))
+
+
 class Delete(unittest.TestCase):
     def test_single_is_a_delete(self):
         ops = helper.plan_delete(SINGLE, request(), ZONES)
@@ -440,6 +523,24 @@ class Conflict(unittest.TestCase):
             helper.send = original
         self.assertEqual(caught.exception.code, "conflict")
         self.assertIn("changed on iCloud", caught.exception.message)
+
+    def test_a_change_with_no_etag_is_never_sent(self):
+        sent = []
+        original = helper.send
+        helper.send = lambda *a, **k: sent.append(a) or (204, {}, b"")
+        try:
+            for op in ({"method": "PUT", "url": HREF, "body": "x", "ifMatch": ""},
+                       {"method": "DELETE", "url": HREF}):
+                with self.assertRaises(helper.Failure) as caught:
+                    helper.run_writes(object(), [op])
+                self.assertEqual(caught.exception.code, "conflict")
+                self.assertIn("Sync, then make the change again", caught.exception.message)
+            # A create carries If-None-Match instead, and still goes.
+            helper.run_writes(object(), [{"method": "PUT", "url": HREF, "body": "x",
+                                          "ifNoneMatch": True}])
+        finally:
+            helper.send = original
+        self.assertEqual(len(sent), 1)
 
 
 if __name__ == "__main__":

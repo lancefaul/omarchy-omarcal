@@ -117,4 +117,17 @@ TestCase {
             "omarchy plugin update lancefaul.omarcal --yes")
     compare(Logic.restartCommand().join(" "), "omarchy restart shell")
   }
+
+  function test_the_sync_row_says_how_long_ago_in_few_words() {
+    var now = new Date(2026, 8, 23, 12, 0, 0).getTime()
+    compare(Logic.syncedLine(0, true, now), "Syncing\u2026")
+    compare(Logic.syncedLine(0, false, now), "Not yet")
+    compare(Logic.syncedLine(now - 20000, false, now), "Just now")
+    compare(Logic.syncedLine(now - 4 * 60000, false, now), "4 min ago")
+    compare(Logic.syncedLine(now - 90 * 60000, false, now), "1 hour ago")
+    compare(Logic.syncedLine(now - 5 * 60 * 60000, false, now), "5 hours ago")
+    compare(Logic.syncedLine(now - 50 * 60 * 60000, false, now), "2 days ago")
+    // A sync that is running says so whatever it last managed.
+    compare(Logic.syncedLine(now - 4 * 60000, true, now), "Syncing\u2026")
+  }
 }

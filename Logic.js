@@ -36,6 +36,21 @@ function timeOf(value) {
   return text.length >= 16 && text.charAt(10) === "T" ? text.slice(11, 16) : ""
 }
 
+// An instant the helper wrote — "2026-09-24T14:15:00-05:00" — as
+// milliseconds. Its offset is part of it, so this is a moment, not a
+// wall clock, and comparing it with Date.now() is sound.
+function instantOf(value) {
+  var at = new Date(String(value || "")).getTime()
+  return isFinite(at) ? at : 0
+}
+
+// The local calendar date a moment falls on, as a key.
+function keyOfTime(now) {
+  var when = new Date(Number(now) || 0)
+  return pad(when.getFullYear(), 4) + "-" + pad(when.getMonth() + 1, 2)
+       + "-" + pad(when.getDate(), 2)
+}
+
 function parseKey(key) {
   var parts = String(key).split("-")
   return { y: parseInt(parts[0], 10), m: parseInt(parts[1], 10), d: parseInt(parts[2], 10) }
@@ -435,11 +450,13 @@ function ensureContrast(foreground, background, minRatio) {
   if (!fg || !bg) return String(foreground)
   if (contrastRatio(hexOf(fg), hexOf(bg)) >= target) return hexOf(fg)
 
-  // Move away from the background: toward white on a dark one, black on a
-  // light one.
-  var limit = relativeLuminance(hexOf(bg)) < 0.5
-    ? { r: 255, g: 255, b: 255 }
-    : { r: 0, g: 0, b: 0 }
+  // Move away from the background, toward whichever of white or black stands
+  // out more against it. Splitting at luminance 0.5 pushed a mid-tone surface
+  // (an accent fill) toward white, which can never pass there: #777 on #888
+  // stopped at 3.5:1 where black reaches 6:1.
+  var white = { r: 255, g: 255, b: 255 }, black = { r: 0, g: 0, b: 0 }
+  var limit = contrastRatio(hexOf(white), hexOf(bg)) >= contrastRatio(hexOf(black), hexOf(bg))
+    ? white : black
   if (contrastRatio(hexOf(limit), hexOf(bg)) < target) return hexOf(limit)
 
   var low = 0, high = 1
@@ -613,6 +630,16 @@ function formatRange(event, timeFormat) {
   var from = formatTime(event.start, timeFormat)
   var to = formatTime(event.end, timeFormat)
   return to && to !== from ? from + " – " + to : from
+}
+
+// A title where a chip or a bar is all the room there is: flattened, and
+// marked with the same clock the day list spells out beside a time when a
+// change of ours is still waiting for iCloud. Without it, a queued change
+// is invisible in the month and the week — the two views most likely to be
+// on screen when one is made.
+function chipTitle(event) {
+  var title = singleLine(event ? event.title : "")
+  return event && event.pending ? "\uf017 " + title : title
 }
 
 // Anything from the server drawn on one line has to be flattened first.
@@ -1344,6 +1371,21 @@ function updateCheckedLine(checkedAt, checking, now) {
   if (hours < 24) return "Checked " + plural(hours, "hour") + " ago"
   return "Checked " + plural(Math.floor(hours / 24), "day") + " ago"
 }
+
+// How long ago the last sync landed, for the menu row that offers another
+// one. Short: it sits as a note at the end of that row, not as a line.
+function syncedLine(lastSync, syncing, now) {
+  if (syncing) return "Syncing\u2026"
+  var at = Number(lastSync)
+  if (!isFinite(at) || at <= 0) return "Not yet"
+  var minutes = Math.floor((now - at) / 60000)
+  if (minutes < 1) return "Just now"
+  if (minutes < 60) return minutes + " min ago"
+  var hours = Math.floor(minutes / 60)
+  if (hours < 24) return plural(hours, "hour") + " ago"
+  return plural(Math.floor(hours / 24), "day") + " ago"
+}
+
 
 // Whether a daily check is due. Worked out here so the timer is only a timer.
 function updateCheckDue(checkedAt, now, enabled) {
@@ -2460,6 +2502,195 @@ function draftChanges(draft, original) {
   return out
 }
 
+// ------------------------------------------------------------- alerts
+//
+// The helper works out when an alarm falls due and remembers what it
+// raised; these say it in words — on the desktop, where there is room for
+// one line, and in the panel's own list, where there are two.
+
+// How long to wait before asking the helper again. `nextAt` is when the
+// soonest alarm falls, in unix seconds, or 0 for none in sight. Never
+// longer than a quarter of an hour, so an event added on the phone is
+// picked up without waiting for its alarm to be missed, and never tighter
+// than fifteen seconds, so a clock that is a moment behind cannot spin.
+function alertWait(nextAt, now) {
+  var soonest = Number(nextAt) > 0 ? Number(nextAt) * 1000 - now : ALERT_MAX_WAIT
+  return Math.max(15000, Math.min(ALERT_MAX_WAIT, soonest))
+}
+
+var ALERT_MAX_WAIT = 15 * 60 * 1000
+
+// How far from its event an alert is, said the way a person would: the
+// tense is the event's, not the alarm's, because what matters is how long
+// there is left, not when the reminder was written.
+function alertLead(alert, now) {
+  if (!alert) return ""
+  if (alert.allDay) {
+    var days = daysBetween(keyOfTime(now), dateKey(alert.start))
+    if (days === 0) return "today"
+    if (days === 1) return "tomorrow"
+    if (days > 1) return "in " + plural(days, "day")
+    return days === -1 ? "yesterday" : plural(-days, "day") + " ago"
+  }
+  var minutes = Math.round((instantOf(alert.start) - now) / 60000)
+  if (minutes === 0) return "now"
+  var ahead = minutes > 0
+  var count = Math.abs(minutes)
+  var said = count < 60
+    ? plural(count, "minute")
+    : count < 1440
+      ? plural(Math.round(count / 60), "hour")
+      : plural(Math.round(count / 1440), "day")
+  return ahead ? "in " + said : said + " ago"
+}
+
+// Notification servers read a body as markup: "Work & Home" can come out
+// blank, and a shared calendar's owner could put a link in the popup.
+function escapeMarkup(value) {
+  return String(value === undefined || value === null ? "" : value)
+    .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+}
+
+// The desktop notification: what it is, and when. One line each, because
+// that is what a popup gives before it starts cutting words off. The body is
+// escaped (markup), and its backslashes doubled, since notify-send undoes
+// backslash escapes in it; the title is plain text to notification servers.
+function alertNotification(alert, now, timeFormat) {
+  if (!alert) return { title: "", body: "" }
+  var when = alert.allDay
+    ? "All day " + alertLead(alert, now)
+    : formatTime(alert.start, timeFormat) + " \u00b7 " + alertLead(alert, now)
+  return {
+    title: singleLine(alert.title) || "(No title)",
+    body: escapeMarkup(alert.calendar ? when + " \u00b7 " + singleLine(alert.calendar) : when)
+      .replace(/\\/g, "\\\\")
+  }
+}
+
+// A row in the panel's list. The event is handed over whole so the row can
+// be drawn as the day list draws it — same time line, same dot, same title
+// — with what is particular to the reminder said underneath: how far off
+// the event is, which calendar it is in, and whether it ever reached the
+// screen. That last is the thing most worth explaining when it did not.
+function alertRow(alert, now, timeFormat, calendars) {
+  if (!alert) return null
+  var lead = alertLead(alert, now)
+  var starts = alert.allDay
+    ? "All day " + lead
+    : (instantOf(alert.start) > now ? "Starts " : "Started ") + lead
+  var note = alert.calendar ? starts + " \u00b7 " + singleLine(alert.calendar) : starts
+  // Under the title, a line each, where the day list puts an address:
+  // whose calendar it is, then how far off the event is — with the
+  // reminder's own fate on the end of that, the way the day list puts
+  // "not sent yet" on the end of a time.
+  var lines = []
+  if (alert.calendar) lines.push(singleLine(alert.calendar))
+  lines.push(alert.popped ? starts : starts + " \u00b7 missed")
+  var row = {
+    key: alert.key,
+    time: formatTime(alert.at, timeFormat),
+    title: singleLine(alert.title) || "(No title)",
+    note: note,
+    metaLines: lines,
+    missed: !alert.popped,
+    seen: !!alert.seen,
+    uid: alert.uid, rid: alert.rid || "", start: alert.start,
+    allDay: !!alert.allDay, calendar: alert.calendar || "",
+    calendarUrl: alert.calendarUrl || ""
+  }
+  row.event = alertSeed(row, calendars)
+  return row
+}
+
+// Opening an event from its reminder: enough of the event to head the
+// viewer while the rest of it is read, which is all the day list hands
+// over too. The colour comes from the calendar it belongs to, so the card
+// is not headed by a blank where every other event has its stripe.
+function alertSeed(row, calendars) {
+  if (!row || !row.uid) return null
+  // Title and colour so the row reads like the event it is about; start
+  // twice so the time line shows one time, not a range of no length.
+  var color = ""
+  for (var i = 0; i < (calendars || []).length; i++)
+    if (calendars[i].url === row.calendarUrl) color = calendars[i].color || ""
+  return {
+    uid: row.uid, rid: row.rid || "", start: row.start, end: row.start,
+    allDay: !!row.allDay, title: row.title, calendar: row.calendar,
+    calendarUrl: row.calendarUrl, color: color
+  }
+}
+
+// The line under the ALERTS heading: how many are listed, or why none are.
+function alertsSummary(count, enabled) {
+  if (!enabled) return "Off \u00b7 nothing will be raised"
+  var n = Number(count) || 0
+  return n ? plural(n, "alert") : "Nothing yet"
+}
+
+function alertRows(alerts, now, timeFormat, calendars) {
+  var out = []
+  for (var i = 0; i < (alerts || []).length; i++) {
+    var row = alertRow(alerts[i], now, timeFormat, calendars)
+    if (row) out.push(row)
+  }
+  return out
+}
+
+// What the bell says for itself when there is nothing under it.
+function alertsEmptyLine(enabled) {
+  return enabled
+    ? "No alerts yet. An event\u2019s alarms show up here when they go off."
+    : "Desktop alerts are off. Turn them on in Settings to be told about an event\u2019s alarms."
+}
+
+function alertCountLabel(unseen) {
+  var count = Number(unseen) || 0
+  return count > 9 ? "9+" : String(count)
+}
+
+
+// -------------------------------------------------------- invitations
+//
+// An event someone else organises, with this account on its list. Replying
+// is saving this account's own answer on its own copy; the server tells the
+// organiser. Three answers, labelled as the answer itself rather than as
+// the act of giving it, so each fits a third of the row beside its glyph;
+// what the answer means is in the tooltip. The one already given is shown
+// as chosen rather than hidden, since changing an answer is as ordinary as
+// giving one.
+
+var REPLY_OPTIONS = [
+  { value: "ACCEPTED", label: "Yes", hint: "Accept the invitation" },
+  { value: "TENTATIVE", label: "Maybe", hint: "Answer Maybe" },
+  { value: "DECLINED", label: "No", hint: "Decline the invitation" }
+]
+
+function replyOptions() { return REPLY_OPTIONS }
+
+function isInvitation(event) {
+  return !!(event && event.invited && event.href)
+}
+
+// What the viewer says about it: who is asking, and what was answered.
+function invitationLines(event) {
+  if (!isInvitation(event)) return []
+  var who = singleLine(event.organizer) || "Someone"
+  var mine = String(event.myStatus || "NEEDS-ACTION").toUpperCase()
+  var said = mine === "ACCEPTED" ? "You accepted."
+           : mine === "DECLINED" ? "You declined."
+           : mine === "TENTATIVE" ? "You answered Maybe."
+           : "You haven\u2019t answered yet."
+  return ["Invited by " + who, said]
+}
+
+function replyRequest(event, status) {
+  return {
+    href: String(event.href || ""), etag: String(event.etag || ""),
+    calendarUrl: String(event.calendarUrl || ""),
+    reply: String(status || "").toUpperCase(), me: String(event.me || "")
+  }
+}
+
 // ----------------------------------------------------------- requests
 //
 // What a save or a delete asks the helper to do, as one object. The helper
@@ -2595,8 +2826,12 @@ function zoneRow(zone, localZone) {
   }
 }
 
+// The closed field's own line. Your own zone says so rather than showing
+// an offset you already live in — the same words the list uses, so the
+// field does not stop agreeing with the menu it was picked from.
 function zoneLabel(name, zones, localZone) {
   if (!name) return "Floating"
+  if (name === localZone) return zoneCity(name) + " (your time zone)"
   for (var i = 0; i < (zones || []).length; i++)
     if (zones[i].name === name) return zoneCity(name) + " (" + utcOffsetLabel(zones[i].offset) + ")"
   return zoneCity(name)

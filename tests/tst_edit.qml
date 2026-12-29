@@ -923,6 +923,12 @@ TestCase {
     compare(Logic.zoneChoices(zones, "buenos a", "", 30)[0].note, "America / Argentina \u00b7 UTC\u22123")
     compare(Logic.zoneChoices(zones, "asia", "", 30).length, 2, "by region")
     compare(Logic.zoneLabel("Asia/Kolkata", zones, ""), "Kolkata (UTC+5:30)")
+    // Your own zone is named as such on the closed field, as in the list:
+    // the offset you live in is not news, and that it is yours is.
+    compare(Logic.zoneLabel("America/Chicago", zones, "America/Chicago"),
+            "Chicago (your time zone)")
+    compare(Logic.zoneLabel("America/Chicago", zones, "Asia/Tokyo"), "Chicago (UTC\u22125)")
+    compare(Logic.zoneLabel("", zones, "America/Chicago"), "Floating")
     compare(Logic.zoneRow(zones[0], "America/Chicago").label, "Chicago (your time zone)")
     compare(Logic.utcOffsetLabel(0), "UTC")
   }
@@ -932,5 +938,59 @@ TestCase {
     verify(o.done && o.queued)
     verify(o.message.indexOf("on this computer") !== -1)
     verify(Logic.writeOutcome("delete", { ok: true, queued: true }).message.indexOf("Deleted") === 0)
+  }
+
+  // ----------------------------------------------------------- invitations
+
+  function invitation(extra) {
+    var e = timed({ href: "https://x/cal/1.ics", etag: '"e1"', calendarUrl: "https://x/cal/",
+                    organizer: "boss@example.com", me: "me@icloud.com",
+                    myStatus: "NEEDS-ACTION", invited: true })
+    for (var k in extra) e[k] = extra[k]
+    return e
+  }
+
+  function test_an_invitation_is_one_only_when_it_has_arrived() {
+    verify(Logic.isInvitation(invitation({})))
+    verify(!Logic.isInvitation(invitation({ invited: false })), "an event of my own")
+    verify(!Logic.isInvitation(invitation({ href: "" })), "not read in full yet")
+    verify(!Logic.isInvitation(null))
+  }
+
+  function test_the_viewer_says_who_asked_and_what_was_answered() {
+    compare(Logic.invitationLines(invitation({})),
+            ["Invited by boss@example.com", "You haven\u2019t answered yet."])
+    compare(Logic.invitationLines(invitation({ myStatus: "ACCEPTED" }))[1], "You accepted.")
+    compare(Logic.invitationLines(invitation({ myStatus: "TENTATIVE" }))[1], "You answered Maybe.")
+    compare(Logic.invitationLines(invitation({ myStatus: "DECLINED" }))[1], "You declined.")
+    compare(Logic.invitationLines(timed({})), [], "not an invitation")
+  }
+
+  function test_the_three_answers() {
+    compare(Logic.replyOptions().map(function (r) { return r.value }),
+            ["ACCEPTED", "TENTATIVE", "DECLINED"])
+    compare(Logic.replyOptions().map(function (r) { return r.label }),
+            ["Yes", "Maybe", "No"])
+    // Short labels only work while the tooltip carries the meaning.
+    compare(Logic.replyOptions().map(function (r) { return r.hint }),
+            ["Accept the invitation", "Answer Maybe", "Decline the invitation"])
+  }
+
+  function test_a_reply_says_which_event_and_whose_answer() {
+    var r = Logic.replyRequest(invitation({}), "accepted")
+    compare(r.href, "https://x/cal/1.ics")
+    compare(r.etag, '"e1"')
+    compare(r.reply, "ACCEPTED")
+    compare(r.me, "me@icloud.com")
+  }
+
+  function test_a_change_still_waiting_is_marked_where_a_chip_is_all_there_is() {
+    // The month and the week have room for a title and nothing else, so
+    // the clock goes on the front of it rather than after a time.
+    compare(Logic.chipTitle({ title: "Lunch" }), "Lunch")
+    compare(Logic.chipTitle({ title: "Lunch", pending: true }), "\uf017 Lunch")
+    // Flattened first, as everywhere else: iCloud writes titles over lines.
+    compare(Logic.chipTitle({ title: "Two\nlines", pending: true }), "\uf017 Two, lines")
+    compare(Logic.chipTitle(null), "")
   }
 }

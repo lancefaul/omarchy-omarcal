@@ -35,10 +35,21 @@ so another provider is one entry plus a chip, and more are coming.
   saved and the form says so.
 - **Works offline.** A save that cannot reach the server is kept on this
   computer, shown at once as not sent yet, and sent with the next sync.
+- **Desktop alerts.** An event's own alarms are raised on the desktop
+  through your normal notifications, and kept in a list behind the bell in
+  the panel's header. They start on; Settings switches them off. After the
+  computer has been off or asleep, alarms from the last 36 hours are caught
+  up: one more than 15 minutes late is listed as missed instead of popping
+  up, and so is anything past ten events at once. Only calendars you are
+  showing can raise one, and events that were cancelled, or that you
+  declined, stay quiet.
+- **Answer invitations** with Yes, Maybe or No from the event viewer. The
+  answer covers every occurrence of a repeating event, and the calendar
+  server tells the organiser.
 - **Settings** for the week start, 12- or 24-hour time, week numbers, the
   sync interval, the hours the day and week rails draw, the calendar new
-  events go to, contact and address suggestions, and the bar clock's own
-  face.
+  events go to, desktop alerts, contact and address suggestions, and the bar
+  clock's own face.
 
 ## Install
 
@@ -100,12 +111,13 @@ Everything here ships with Omarchy; none of it comes from pip.
 | `libsecret` | `secret-tool`, for the keyring |
 | `wl-clipboard` | `wl-copy`, for the copy buttons |
 | `xdg-desktop-portal-gtk` | the file dialog for attachments |
+| `libnotify` | `notify-send`, for desktop alerts |
 
 ## Where things are kept
 
 | Path | Holds |
 | --- | --- |
-| `~/.local/state/omarcal/cache.db` | synced events, calendars, accounts, settings, changes waiting to be sent, and — only if you allow it — contact names and addresses |
+| `~/.local/state/omarcal/cache.db` | synced events, calendars, accounts, settings, changes waiting to be sent, the alerts already raised, and — only if you allow it — contact names and addresses |
 | keyring, schema `org.omarchy.omarcal` | app-specific passwords |
 
 Removing the plugin leaves both; `Disconnect account` in the account form

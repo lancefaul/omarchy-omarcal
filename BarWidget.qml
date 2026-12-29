@@ -107,8 +107,24 @@ BarWidget {
     onTriggered: panelLoader.active = true
   }
 
+  // Each bar builds this widget, so only the service's owner answers IPC.
+  // `service` is kept here: it may already read null while destroyed, and a
+  // widget whose service changes leaves the old one first.
+  // ipc-join:begin (tests/ipc-owner.sh runs these lines as they are)
+  property var ipcService: null
+  function joinIpc() {
+    if (ipcService && ipcService !== service) ipcService.leaveIpc(root)
+    ipcService = service
+    if (service) service.joinIpc(root)
+  }
+  Component.onDestruction: if (ipcService) ipcService.leaveIpc(root)
+  // ipc-join:end
+  onServiceChanged: joinIpc()
+  Component.onCompleted: joinIpc()
+
   IpcHandler {
     target: "omarcal"
+    enabled: root.service !== null && root.service.ipcOwner === root
 
     function refresh(): void { root.broadcast("refresh") }
     function open(): void { root.open() }
@@ -127,6 +143,11 @@ BarWidget {
     fixedHeight: root.vertical ? root.verticalLines.length * Style.bar.iconSlot : -1
     horizontalMargin: 8.75
     verticalPadding: 8.75
+    // The shell names nothing for Orca (#3): the date it shows, and what a
+    // press does.
+    Accessible.role: Accessible.Button
+    Accessible.name: "Calendar, " + Qt.formatDateTime(root.now, "dddd, MMMM d")
+    Accessible.onPressAction: root.togglePanel()
 
     onPressed: function (which) {
       if (which === Qt.MiddleButton) { if (root.bar) root.bar.run("omarchy-menu-timezone") }

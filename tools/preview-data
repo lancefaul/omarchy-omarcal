@@ -1,0 +1,161 @@
+#!/usr/bin/env python3
+"""Build a made-up calendar for the marketplace preview, and put it back.
+
+The screenshots that go out with this plugin must never show a real
+calendar, so the shot is taken against a cache built here: one invented
+account, three calendars, a week of invented events, and an alert already
+raised so the bell has something to count.
+
+    tools/preview-data swap     back up the real cache, put this one in
+    tools/preview-data restore  put the real one back
+
+`restore` is safe to run twice, and refuses to run if the backup is gone.
+"""
+import os
+import shutil
+import sqlite3
+import subprocess
+import sys
+import time
+from datetime import datetime, timedelta
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+HELPER = os.path.join(HERE, "..", "helper", "omarcal-helper")
+STATE = os.path.expanduser("~/.local/state/omarcal")
+CACHE = os.path.join(STATE, "cache.db")
+BACKUP = os.path.join(STATE, "cache.db.real")
+
+ACCOUNT = "you@example.com"
+SERVER = "https://caldav.example.com"
+CALENDARS = [
+    ("family", "Family", "#4f9d69"),
+    ("personal", "Personal", "#9d5fb0"),
+    ("work", "Work", "#3f7fd0"),
+]
+
+# (calendar, title, day offset from Monday, start hour, length in hours,
+#  location, alarm)
+EVENTS = [
+    ("work", "Sprint planning", 0, 9.5, 1.0, "", "-PT15M"),
+    ("personal", "Long run", 0, 6.5, 1.0, "River path", ""),
+    ("family", "Grandma visiting", 0, None, 3, "", ""),
+    ("work", "Design review", 1, 11.0, 1.0, "", ""),
+    ("family", "Football practice", 1, 17.5, 1.5, "Memorial Park", "-PT30M"),
+    ("work", "One to one", 2, 10.0, 0.5, "", ""),
+    ("personal", "Dentist", 2, 14.0, 1.0, "12 High Street", "-PT1H"),
+    ("work", "Conference week", 2, None, 3, "", ""),
+    ("family", "Parents' evening", 3, 18.0, 1.5, "Oakfield School", "-PT1H"),
+    ("personal", "Book club", 3, 19.5, 2.0, "", ""),
+    ("work", "Retro", 4, 15.0, 1.0, "", ""),
+    ("family", "Swimming lessons", 4, 9.0, 1.0, "Leisure centre", ""),
+    ("personal", "Farmers' market", 5, 9.0, 2.0, "Market square", ""),
+    ("family", "Birthday party", 5, 14.0, 2.5, "43 Mill Lane", "-PT1D"),
+    ("personal", "Roast dinner", 6, 13.0, 2.0, "", ""),
+]
+
+
+def monday(today):
+    return (today - timedelta(days=today.weekday())).replace(
+        hour=0, minute=0, second=0, microsecond=0)
+
+
+def stamp(when):
+    return when.strftime("%Y%m%dT%H%M%S")
+
+
+def ics(uid, title, start, end, all_day, location, alarm):
+    when = (f"DTSTART;VALUE=DATE:{start.strftime('%Y%m%d')}\r\n"
+            f"DTEND;VALUE=DATE:{end.strftime('%Y%m%d')}") if all_day else (
+            f"DTSTART;TZID=America/Chicago:{stamp(start)}\r\n"
+            f"DTEND;TZID=America/Chicago:{stamp(end)}")
+    lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//omarcal//preview//EN",
+             "BEGIN:VEVENT", f"UID:{uid}", "DTSTAMP:20260101T000000Z", when,
+             f"SUMMARY:{title}"]
+    if location:
+        lines.append(f"LOCATION:{location}")
+    if alarm:
+        lines += ["BEGIN:VALARM", "ACTION:DISPLAY", "DESCRIPTION:Reminder",
+                  f"TRIGGER:{alarm}", "END:VALARM"]
+    lines += ["END:VEVENT", "END:VCALENDAR", ""]
+    return "\r\n".join(lines)
+
+
+def build(path):
+    helper = __import__("importlib.machinery", fromlist=["SourceFileLoader"])
+    loader = helper.SourceFileLoader("omarcal_helper_preview", HELPER)
+    spec = __import__("importlib.util", fromlist=["spec_from_loader"]).spec_from_loader(
+        "omarcal_helper_preview", loader)
+    module = __import__("importlib.util", fromlist=["module_from_spec"]).module_from_spec(spec)
+    loader.exec_module(module)
+
+    conn = sqlite3.connect(path)
+    conn.executescript(module.SCHEMA)
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(objects)")}
+    if "pending" not in cols:
+        conn.execute("ALTER TABLE objects ADD COLUMN pending INTEGER NOT NULL DEFAULT 0")
+    conn.execute("INSERT INTO accounts(user, server, home, added) VALUES(?,?,?,?)",
+                 (ACCOUNT, SERVER, SERVER + "/home/", int(time.time())))
+    urls = {}
+    for key, name, color in CALENDARS:
+        url = f"{SERVER}/home/{key}/"
+        urls[key] = url
+        conn.execute("INSERT INTO calendars(url, href, name, color, account, enabled,"
+                     " synced_at) VALUES(?,?,?,?,?,1,?)",
+                     (url, f"/home/{key}/", name, color, ACCOUNT, int(time.time())))
+
+    start_of_week = monday(datetime.now())
+    for i, (key, title, day, hour, length, where, alarm) in enumerate(EVENTS):
+        day_start = start_of_week + timedelta(days=day)
+        if hour is None:
+            begin, finish, all_day = day_start, day_start + timedelta(days=length), True
+        else:
+            begin = day_start + timedelta(hours=hour)
+            finish = begin + timedelta(hours=length)
+            all_day = False
+        uid = f"omarcal-preview-{i}"
+        module.put_row(conn, urls[key] + uid + ".ics",
+                       ics(uid, title, begin, finish, all_day, where, alarm), '"p"', 0)
+
+    # One reminder already raised, so the bell has a count and the list has
+    # something in it. Twelve minutes ago, of an event this afternoon.
+    now = int(time.time())
+    event_at = int((datetime.now().replace(minute=0, second=0, microsecond=0)
+                    + timedelta(hours=2)).timestamp())
+    conn.execute(
+        "INSERT INTO alerts(key, uid, rid, calendar, calendar_url, title, at, start,"
+        " all_day, fired, popped, seen, dismissed)"
+        " VALUES('preview|0','omarcal-preview-6','','Personal',?,'Dentist',?,?,0,?,1,0,0)",
+        (urls["personal"], now - 12 * 60, event_at, now - 12 * 60))
+    for key, value in (("alertsSince", str(now - 86400)), ("defaultView", '"week"'),
+                       # The waking hours only: a full 24 across this width
+                       # squeezes every title down to one letter.
+                       ("dayStartHour", "6"), ("dayEndHour", "22")):
+        conn.execute("INSERT OR REPLACE INTO settings(key, value) VALUES(?,?)", (key, value))
+    conn.commit()
+    conn.close()
+
+
+def swap():
+    if os.path.exists(BACKUP):
+        sys.exit(f"refusing: {BACKUP} already exists — restore first")
+    shutil.copy2(CACHE, BACKUP)
+    os.remove(CACHE)
+    build(CACHE)
+    print(f"made-up cache in place; the real one is at {BACKUP}")
+
+
+def restore():
+    if not os.path.exists(BACKUP):
+        sys.exit(f"refusing: no backup at {BACKUP}")
+    shutil.move(BACKUP, CACHE)
+    print("the real cache is back")
+
+
+if __name__ == "__main__":
+    mode = sys.argv[1] if len(sys.argv) > 1 else ""
+    if mode == "swap":
+        swap()
+    elif mode == "restore":
+        restore()
+    else:
+        print(__doc__)

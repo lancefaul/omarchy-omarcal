@@ -425,6 +425,12 @@ Notes from wiring it up, all of which cost a shell restart to find:
 - Opening the panel over IPC maps it, but it dismisses as soon as anything
   takes focus, so it cannot be screenshotted that way. Capturing it needs the
   temporary-IPC-rect method used for omedia's preview.
+- **The preview must never show a real calendar.** `tools/preview-data swap`
+  backs up the cache and puts an invented one in its place — one account,
+  three calendars, a week of made-up events and one alert already raised —
+  and `tools/preview-data restore` puts the real one back. Take the shot
+  between the two, cropped to the card's own accent border so nothing behind
+  the panel is in frame.
 
 ### Later — writes (a second release)
 - [x] Create / edit / delete via PUT and DELETE with `If-Match` (built
@@ -435,6 +441,26 @@ Notes from wiring it up, all of which cost a shell restart to find:
       deserves its own test suite.
 - [x] Conflict handling on 412 — the form stays open and says the event
       changed elsewhere; a sync follows so reopening shows the latest.
+- [x] Replying to an invitation (RFC 6638): the viewer offers Accept, Maybe
+      and Decline on an event someone else organises with this account on
+      its list; the answer is this account's own PARTSTAT on its own copy,
+      SEQUENCE untouched, and iCloud passes it to the organiser. Checked
+      live 2026-09-23 against a pretend invitation in Personal.
+- [x] Desktop alerts (2026-09-23): an event's VALARMs become reminders on
+      the desktop, posted through libnotify so whatever is serving
+      notifications shows them and Do Not Disturb still applies. Which
+      alarms have fallen due is recorded in the helper's own table, keyed by
+      event, occurrence and time, so restarting the shell cannot raise one
+      twice nor lose what it raised while down. Anything more than a quarter
+      of an hour late is listed rather than thrown on screen; nothing from
+      before alerts were first asked for is announced at all; and only
+      calendars the panel is showing are considered. The bell in the panel
+      header carries the count of unread ones and opens the list, where a
+      row opens its event. Checked live 2026-09-23: an alarm two minutes out
+      woke the service on its own schedule and reached the desktop.
+      Before 2.1.0 (2026-12-29): all-day alarms count from local midnight,
+      cancelled and declined events stay quiet, each event pops
+      once per check (ten at most), and one unreadable event no longer stops the rest.
 - libical discards parameters it does not know unless told otherwise; the
   helper sets ASSUME_IANA_TOKEN, or a save strips Apple's ROUTING=CAR. It
   also replaces an empty property with an X-LIC-ERROR line, which `clean()`
@@ -455,12 +481,12 @@ Notes from wiring it up, all of which cost a shell restart to find:
       `\ / : * ? " < > |` in a filename. The form enforces the first, second
       and fourth (20 MB read as 20,000,000 bytes). Confirm with an upload test
       in the write-path work.
-- [ ] CONFERENCE (RFC 7986) for video calls: written by the form, but whether
-      the iPhone shows it is unverified until the first real save.
-- [ ] Structured location: a picked address carries its point, to be written
-      as `X-APPLE-STRUCTURED-LOCATION` (geo: URI, X-TITLE, X-ADDRESS) the way
-      Apple writes it. Whether the iPhone then shows the map and works out
-      travel time from it is unverified until the first real save.
+- [x] CONFERENCE (RFC 7986) for video calls — **confirmed on the iPhone
+      2026-09-21**: an event omarcal wrote showed its video link.
+- [x] Structured location — **confirmed on the iPhone 2026-09-21**: an
+      `X-APPLE-STRUCTURED-LOCATION` written by omarcal (geo: URI, X-TITLE,
+      X-ADDRESS) showed as a map, and a written `X-APPLE-TRAVEL-DURATION` as
+      the event's travel time.
 - Default calendar (2026-09-21): iCloud does not publish RFC 6638
   `schedule-default-calendar-URL` (probed: the inbox answers without it), so
   a new event goes to the calendar chosen in Settings → NEW EVENTS, or the

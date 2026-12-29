@@ -13,6 +13,25 @@ import "Logic.js" as Logic
 QtObject {
   id: root
 
+  // The bar widgets loaded, one per bar (a bar per monitor). Only the first
+  // has its IpcHandler enabled: two enabled handlers for one target make
+  // Quickshell log "another handler is registered for target omarcal" and
+  // ignore the second anyway. A widget joins when it has the service and
+  // leaves when destroyed, so `qs ipc call omarcal` still answers after a
+  // monitor's bar goes away (Quickshell promotes a handler that was refused
+  // once the registered one goes, so the order of the two `enabled` updates
+  // at a hand-over doesn't matter). The owner is the first bar's widget, so
+  // `qs ipc call omarcal open` opens that bar's panel, as before.
+  property var ipcWidgets: []
+  readonly property var ipcOwner: ipcWidgets.filter(function (w) { return !!w })[0] || null
+  function joinIpc(widget) {
+    if (widget && ipcWidgets.indexOf(widget) < 0) ipcWidgets = ipcWidgets.concat([widget])
+  }
+  function leaveIpc(widget) {
+    // Anything already gone reads null: dropped here too.
+    ipcWidgets = ipcWidgets.filter(function (w) { return w && w !== widget })
+  }
+
   property string account: ""
   // Changes saved while offline and not yet on iCloud, and those iCloud
   // refused when they were sent — as `status` last reported them.
@@ -534,14 +553,26 @@ QtObject {
         root.error = payload.error || "the sync failed"
         return
       }
-      // Per-calendar errors do not stop the others; surface the first.
+      // Per-calendar errors do not stop the others; each is listed, a line
+      // apiece, so a second failing calendar isn't hidden behind the first.
       var failed = (payload.calendars || []).filter(function (c) { return c.ok === false })
-      root.error = failed.length ? (failed[0].name + ": " + (failed[0].error || "failed")) : ""
+      root.error = failed.map(function (c) {
+        return c.name + ": " + (c.error || "couldn't be synced. omarcal tries again with the next sync.")
+      }).join("\n")
       root.lastSync = Date.now()
+      // Read the list back whatever the sync fetched. A calendar whose ctag
+      // did not move can still have changed underneath us — a queued change
+      // sent on the way in, another copy of the helper, a second panel — and
+      // trusting the sync's own tally left the list on screen stale until a
+      // calendar was toggled off and on again.
+      root.reload()
       var moved = (payload.calendars || []).some(function (c) {
         return c.added || c.changed || c.removedCount
       })
-      if (moved) { root.reload(); root.loadPlacesHistory() }
+      if (moved) root.loadPlacesHistory()
+      // An alarm can have arrived with the events just pulled in, and its
+      // moment can already have come.
+      if (moved) root.checkAlerts()
       root.refreshStatus()
       // An address book changes slowly and has no sync token here, so it is
       // fetched whole — once a day is plenty.
@@ -661,7 +692,7 @@ QtObject {
       // A conflict means the cache is behind iCloud; a sync brings it level
       // so reopening the event shows what changed it.
       if (payload && !payload.ok && payload.code === "conflict") root.sync()
-      if (payload && payload.ok) root.reload()
+      if (payload && payload.ok) { root.reload(); root.checkAlerts() }
       root.refreshStatus()
       root.writeFinished(action, payload)
     }
@@ -792,6 +823,117 @@ QtObject {
     }
   }
 
+  // ------------------------------------------------------------------ alerts
+  //
+  // The helper decides what has fallen due and remembers it; this asks,
+  // puts what it is handed on the desktop, and sleeps until the next one.
+  // Nothing here keeps state of its own, so a restart picks up mid-stride.
+
+  property var alerts: []
+  property int alertsUnseen: 0
+  // Two things can go wrong, and one going right says nothing of the other.
+  property string alertCheckError: ""
+  property string alertSendError: ""
+  readonly property string alertsError: alertCheckError || alertSendError
+  readonly property bool alertsEnabled: setting("alertsEnabled", true) !== false
+
+  function checkAlerts() {
+    if (alertsProc.running) return
+    alertsProc.command = [helper, "alerts-due"]
+    alertsProc.running = true
+  }
+
+  function markAlertsSeen() {
+    if (!alertsUnseen || alertEditProc.running) return
+    alertEditProc.command = [helper, "alerts-seen"]
+    alertEditProc.running = true
+  }
+
+  function clearAlert(key) {
+    if (alertEditProc.running) return
+    alertEditProc.command = key
+      ? [helper, "alerts-clear", "--key", String(key)]
+      : [helper, "alerts-clear"]
+    alertEditProc.running = true
+  }
+
+  property Process alertsProc: Process {
+    running: false
+    stdout: StdioCollector { id: alertsOut; waitForEnd: true }
+    onExited: {
+      var payload = root.parse(alertsOut.text, root.error)
+      if (!payload || !payload.ok) {
+        // Asked again all the same: one bad answer must not be the last.
+        root.alertCheckError = "Alerts could not be checked; trying again within 15 minutes"
+        alertClock.interval = Logic.alertWait(0, Date.now())
+        alertClock.restart()
+        return
+      }
+      root.alertCheckError = ""
+      root.alerts = payload.alerts || []
+      root.alertsUnseen = payload.unseen || 0
+      var due = payload["raise"] || []
+      for (var i = 0; i < due.length; i++) root.raiseAlert(due[i])
+      // Asked for again when the next alarm falls, or in a quarter of an
+      // hour, whichever comes first.
+      alertClock.interval = Logic.alertWait(payload.nextAt, Date.now())
+      alertClock.restart()
+    }
+  }
+
+  property Process alertEditProc: Process {
+    running: false
+    stdout: StdioCollector { id: alertEditOut; waitForEnd: true }
+    onExited: {
+      var payload = root.parse(alertEditOut.text, "")
+      if (!payload || !payload.ok) return
+      root.alerts = payload.alerts || []
+      root.alertsUnseen = payload.unseen || 0
+    }
+  }
+
+  property Timer alertClock: Timer {
+    interval: 60000
+    repeat: false
+    onTriggered: root.checkAlerts()
+  }
+
+  // What is waiting to be said, since one notify-send runs at a time and
+  // several alarms can fall on the same minute.
+  property var alertQueue: []
+
+  function raiseAlert(alert) {
+    alertQueue = alertQueue.concat([alert])
+    sendNextAlert()
+  }
+
+  function sendNextAlert() {
+    if (notifyProc.running || !alertQueue.length) return
+    var alert = alertQueue[0]
+    alertQueue = alertQueue.slice(1)
+    var said = Logic.alertNotification(alert, Date.now(),
+                                       String(root.setting("timeFormat", "12h")))
+    // Posted the way any application posts one, so whatever is serving
+    // notifications shows it and Do Not Disturb still means what it says.
+    notifyProc.command = ["notify-send", "--app-name=omarcal",
+                          "--icon=x-office-calendar", "--urgency=normal",
+                          // A shared calendar's event titled "--wait" would
+                          // otherwise be an option and stall the alert queue.
+                          "--", said.title, said.body]
+    notifyProc.running = true
+  }
+
+  property Process notifyProc: Process {
+    running: false
+    onExited: function (code) {
+      // Nothing on the desktop is worth breaking the panel over, but the
+      // settings page should be able to say why it is silent.
+      root.alertSendError = code === 0
+        ? "" : "Desktop alerts could not be sent: notify-send exited " + code
+      root.sendNextAlert()
+    }
+  }
+
   property Timer refreshTimer: Timer {
     // Honours refreshMinutes, and never faster than a minute: the interval is
     // a person's typed number, and a zero here would spin.
@@ -823,6 +965,7 @@ QtObject {
     repeat: false
     onTriggered: {
       root.sync()
+      root.checkAlerts()
       root.loadPlacesHistory()
       if (Logic.updateCheckDue(root.updateCheckedAt, Date.now(), root.updateCheck))
         root.checkForUpdate()

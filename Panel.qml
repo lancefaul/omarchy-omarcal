@@ -26,6 +26,20 @@ Panel {
   readonly property var barIdentity: hostWidget || root
   readonly property var service: bar && bar.shell ? bar.shell.serviceFor(root.moduleName) : null
 
+  // An icon dragged elsewhere on the bar is re-parented, which KeyboardPanel's
+  // position watcher misses, so the panel would open where the icon was.
+  // Handing it the icon again measures afresh (not while it's still fading
+  // out: without an icon it has no screen).
+  // anchor:begin
+  function findAnchor() {
+    if (panel.visible) return
+    var icon = anchorItem
+    anchorItem = null
+    anchorItem = icon
+  }
+  // anchor:end
+  function open() { findAnchor(); controller.show() }
+
   property date today: new Date()
   readonly property string todayKey: Qt.formatDate(today, "yyyy-MM-dd")
 
@@ -120,6 +134,7 @@ Panel {
     if (viewerOpen) closeEvent()
     settingsOpen = false
     searchOpen = false
+    alertsOpen = false
     dayOptionsOpen = false
     var base = Logic.newEvent(selectedKey, todayKey,
                               Qt.formatTime(new Date(), "HH:mm"), newEventCalendar)
@@ -358,6 +373,20 @@ Panel {
   }
 
   // A delete always asks, series or not.
+  // An invitation someone else organises, with this account on its list.
+  readonly property bool viewerInvitation: Logic.isInvitation(viewerEvent)
+  // True from pressing an answer until it comes back, so the viewer stays
+  // open on the event rather than closing as a save does.
+  property bool replying: false
+
+  function reply(status) {
+    if (!service || service.writing || !viewerInvitation) return
+    replying = true
+    editNotice = ""
+    editNoticeBad = false
+    service.saveEvent(Logic.replyRequest(viewerEvent, status))
+  }
+
   function requestDelete() {
     if (!viewerEditable) return
     pendingScopes = Logic.scopeChoices(viewerEvent, [])
@@ -418,6 +447,16 @@ Panel {
     target: root.service
     function onWriteFinished(action, payload) {
       var outcome = Logic.writeOutcome(action, payload)
+      if (root.replying) {
+        root.replying = false
+        root.editNoticeBad = !outcome.done
+        root.editNotice = outcome.done && !outcome.queued ? "" : outcome.message
+        // Stay on the event and read it again: the answer is part of it now.
+        if (outcome.done && root.viewerSeed && root.service)
+          root.service.loadEvent(root.viewerSeed.uid, root.viewerSeed.rid || "",
+                                 root.viewerSeed.allDay ? "" : String(root.viewerSeed.start || ""))
+        return
+      }
       if (!outcome.done) {
         // The form stays open with everything typed in it, and says why.
         root.editNotice = outcome.message
@@ -585,6 +624,7 @@ Panel {
   function openSearch() {
     closeSetup()
     settingsOpen = false
+    alertsOpen = false
     searchOpen = true
   }
 
@@ -604,6 +644,7 @@ Panel {
   function openSettings() {
     closeSetup()
     searchOpen = false
+    alertsOpen = false
     settingsOpen = true
   }
 
@@ -612,6 +653,51 @@ Panel {
   function toggleSettings() {
     if (settingsOpen) closeSettings()
     else openSettings()
+  }
+
+  // What the alarms already raised, and the ones that came while nobody was
+  // looking. Opening it is reading it, so the count on the bell goes then —
+  // the list itself stays until it is cleared.
+  property bool alertsOpen: false
+  // The list's own clock. "starts in 15 minutes" has to go on meaning it
+  // while the list is being read, and the panel's `today` only moves when
+  // the day does.
+  property double alertsNow: Date.now()
+  readonly property var alertRows: service
+    ? Logic.alertRows(service.alerts, alertsNow, timeFormat, service.calendars) : []
+
+  Timer {
+    interval: 30000
+    repeat: true
+    running: root.alertsOpen
+    onTriggered: root.alertsNow = Date.now()
+  }
+
+  function openAlerts() {
+    closeSetup()
+    searchOpen = false
+    settingsOpen = false
+    alertsOpen = true
+    alertsNow = Date.now()
+    if (service) {
+      service.checkAlerts()
+      service.markAlertsSeen()
+    }
+  }
+
+  function closeAlerts() { alertsOpen = false }
+
+  function toggleAlerts() {
+    if (alertsOpen) closeAlerts()
+    else openAlerts()
+  }
+
+  function openAlert(row) {
+    var seed = row ? row.event : null
+    if (!seed) return
+    selectedKey = Logic.dateKey(seed.start)
+    closeAlerts()
+    openEvent(seed)
   }
 
   // The account form, which takes over the calendar column while open. Only
@@ -717,6 +803,7 @@ Panel {
   function openSetup() {
     settingsOpen = false
     searchOpen = false
+    alertsOpen = false
     setupEditing = false
     setupChangingPassword = false
     setupUser = ""
@@ -735,6 +822,7 @@ Panel {
   function editAccount() {
     settingsOpen = false
     searchOpen = false
+    alertsOpen = false
     setupEditing = true
     setupChangingPassword = false
     setupUser = service ? service.account : ""
@@ -901,6 +989,32 @@ Panel {
   // One row of a dropdown — the Picker's, and every suggestion list's — so
   // the two cannot drift apart. A label, an optional note on the right in
   // the subdued colour, the hover fill, bold when it is the current value.
+  // The keyboard's mark: a 2px accent outline just outside whatever has focus.
+  component FocusRing: Rectangle {
+    property real gap: 2
+    anchors.fill: parent
+    anchors.margins: -gap
+    radius: (parent && parent.radius !== undefined ? parent.radius : 0) + gap
+    color: "transparent"
+    border.width: 2
+    border.color: Color.accent
+    visible: parent ? parent.activeFocus : false
+    z: 10
+  }
+
+  // Omarchy's Button with Tab, a ring and a name for Orca. Its own
+  // `focusable` defaults off, which left every button pointer-only (#2), and
+  // the shell sets no Accessible.* at all (#3). An icon-only button with no
+  // tooltip names itself through accessibleName.
+  component PanelButton: Button {
+    focusable: true
+    property string accessibleName: ""
+    function activate() { clicked() }
+    Accessible.role: Accessible.Button
+    Accessible.name: accessibleName !== "" ? accessibleName : (text !== "" ? text : tooltipText)
+    Accessible.onPressAction: clicked()
+  }
+
   component MenuRow: Rectangle {
     id: menuRow
     property string label: ""
@@ -912,6 +1026,9 @@ Panel {
     property bool highlighted: false
     readonly property bool lit: menuRowArea.containsMouse || highlighted
     signal activated()
+    Accessible.role: Accessible.MenuItem
+    Accessible.name: note !== "" ? label + ", " + note : label
+    Accessible.onPressAction: activated()
 
     height: wrap
       ? Math.max(Style.spacing.popupRowHeight,
@@ -1099,6 +1216,15 @@ Panel {
     }
 
     BorderSurface {
+      function activate() { menu.opened ? menu.close() : menu.open() }
+      Accessible.role: Accessible.ComboBox
+      Accessible.name: picker.labelFor(picker.value)
+      Accessible.onPressAction: activate()
+      activeFocusOnTab: true
+      Keys.onReturnPressed: trigger.activate()
+      Keys.onEnterPressed: trigger.activate()
+      Keys.onSpacePressed: trigger.activate()
+      FocusRing {}
       id: trigger
       anchors.fill: parent
       radius: Style.cornerRadius
@@ -1263,6 +1389,19 @@ Panel {
     property string hint: ""
     property bool checked: false
     signal toggled()
+    function activate() { toggled() }
+    objectName: "setting:" + label
+    Accessible.role: Accessible.CheckBox
+    Accessible.checkable: true
+    Accessible.checked: checked
+    Accessible.name: label
+    Accessible.description: hint
+    Accessible.onPressAction: toggled()
+    activeFocusOnTab: true
+    Keys.onReturnPressed: settingSwitch.activate()
+    Keys.onEnterPressed: settingSwitch.activate()
+    Keys.onSpacePressed: settingSwitch.activate()
+    FocusRing {}
 
     width: parent ? parent.width : 0
     implicitHeight: Math.max(settingText.implicitHeight, settingToggle.implicitHeight)
@@ -1358,7 +1497,7 @@ Panel {
       Repeater {
         model: settingChoice.options
 
-        Button {
+        PanelButton {
           required property var modelData
           width: (choiceRow.width - choiceRow.spacing * (settingChoice.options.length - 1))
                  / settingChoice.options.length
@@ -1389,6 +1528,18 @@ Panel {
       !!(root.service && root.service.syncingCalendar === entry.url)
     signal toggled()
     signal syncRequested()
+    function activate() { toggled() }
+    objectName: "calendar:" + (entry.url || "")
+    Accessible.role: Accessible.CheckBox
+    Accessible.checkable: true
+    Accessible.checked: picked
+    Accessible.name: entry.name + (failed ? ", failed to sync: " + entry.error : "")
+    Accessible.onPressAction: toggled()
+    activeFocusOnTab: true
+    Keys.onReturnPressed: row.activate()
+    Keys.onEnterPressed: row.activate()
+    Keys.onSpacePressed: row.activate()
+    FocusRing {}
 
     // The calendar's own colour, not the theme accent: on a list where every
     // row is a different calendar, the fill is the quickest way to tell which
@@ -1419,7 +1570,7 @@ Panel {
     // only exists while you are on top of it cannot be found by looking.
     // Its own sibling, not part of the row beside it, so the gap before it
     // can be tighter than the one between the box and the name.
-    Button {
+    PanelButton {
       id: rowSync
       anchors.right: parent.right
       anchors.rightMargin: Style.space(4)
@@ -1464,8 +1615,8 @@ Panel {
         width: parent.width - rowIcon.width - parent.spacing
         textFormat: Text.PlainText
         // One line, like the browse row. A calendar that failed to sync says
-        // so by colour; the message itself is in the panel's footer.
-        text: Logic.singleLine(row.entry.name)
+        // so in words as well as colour; the message is in the panel's footer.
+        text: Logic.singleLine(row.entry.name) + (row.failed ? " \u00b7 failed" : "")
         elide: Text.ElideRight
         color: row.failed ? root.danger : row.foreground
         font.family: row.fontFamily
@@ -1530,6 +1681,15 @@ Panel {
     property string title: ""
     property string detail: ""
     signal chosen()
+    function activate() { chosen() }
+    Accessible.role: Accessible.Button
+    Accessible.name: detail !== "" ? title + ", " + detail : title
+    Accessible.onPressAction: chosen()
+    activeFocusOnTab: true
+    Keys.onReturnPressed: suggestion.activate()
+    Keys.onEnterPressed: suggestion.activate()
+    Keys.onSpacePressed: suggestion.activate()
+    FocusRing {}
 
     width: parent ? parent.width : 0
     height: suggestionLines.implicitHeight + Style.space(8)
@@ -1596,6 +1756,15 @@ Panel {
     property string glyph: "\udb80\udd40"
     property bool open: false
     signal clicked()
+    function activate() { clicked() }
+    Accessible.role: Accessible.ComboBox
+    Accessible.name: text
+    Accessible.onPressAction: clicked()
+    activeFocusOnTab: true
+    Keys.onReturnPressed: fieldTrigger.activate()
+    Keys.onEnterPressed: fieldTrigger.activate()
+    Keys.onSpacePressed: fieldTrigger.activate()
+    FocusRing {}
 
     height: root.fieldHeight
     radius: Style.cornerRadius
@@ -1808,7 +1977,7 @@ Panel {
           width: calendarPop.availableWidth
           height: root.controlSize
 
-          Button {
+          PanelButton {
             anchors.left: parent.left
             width: root.controlSize
             height: root.controlSize
@@ -1829,7 +1998,7 @@ Panel {
             font.bold: true
           }
 
-          Button {
+          PanelButton {
             anchors.right: parent.right
             width: root.controlSize
             height: root.controlSize
@@ -1866,8 +2035,22 @@ Panel {
                                    root.weekStartDay, root.todayKey)
 
             Rectangle {
+              id: dateCell
               required property var modelData
               readonly property bool chosen: modelData.key === dateField.value
+              function activate() {
+                calendarPop.close()
+                dateField.picked(modelData.key)
+              }
+              Accessible.role: Accessible.Button
+              Accessible.name: Logic.longDate(modelData.key)
+              Accessible.selected: chosen
+              Accessible.onPressAction: activate()
+              activeFocusOnTab: true
+              Keys.onReturnPressed: dateCell.activate()
+              Keys.onEnterPressed: dateCell.activate()
+              Keys.onSpacePressed: dateCell.activate()
+              FocusRing {}
               width: dateGrid.cell
               height: Math.round(dateGrid.cell * 0.9)
               radius: Style.spacing.labelGap
@@ -1971,8 +2154,22 @@ Panel {
             model: timeField.choices
 
             Rectangle {
+              id: timeRow
               required property var modelData
               readonly property bool chosen: modelData.value === timeField.value
+              function activate() {
+                timePop.close()
+                timeField.picked(modelData.value)
+              }
+              Accessible.role: Accessible.Button
+              Accessible.name: modelData.label
+              Accessible.selected: chosen
+              Accessible.onPressAction: activate()
+              activeFocusOnTab: true
+              Keys.onReturnPressed: timeRow.activate()
+              Keys.onEnterPressed: timeRow.activate()
+              Keys.onSpacePressed: timeRow.activate()
+              FocusRing {}
               width: timeList.width
               height: Style.spacing.popupRowHeight
               radius: Style.spacing.labelGap
@@ -2082,13 +2279,38 @@ Panel {
     id: dayEntry
     property var event: ({})
     property string timeFormat: "12h"
+    // A line under the title for whatever the row is about that the event
+    // itself does not say — an alert's "starts in 15 minutes", say. Empty
+    // everywhere else, which is every list but that one.
+    // Lines under the title for whatever the row is about that the event
+    // itself does not say — an alert's calendar and how far off it is.
+    // Empty everywhere else, which is every list but that one.
+    property var metaLines: []
+    // A control on the right of the row, inside it rather than beside it:
+    // the row's own ground runs under it, so the two read as one thing.
+    property Component trailingControl: null
     // Cut off at the column's edge, or wrapped onto as many lines as it
     // takes. The time line never wraps: it is eight characters and always
     // fits, and letting it wrap would only ever be a rendering accident.
     property bool wrap: false
     signal activated()
+    function activate() { activated() }
+    objectName: "event:" + (event.uid || "") + "|" + (event.rid || "") + "|" + (event.start || "")
+    // Read as one line: what, when, whose. Built from the event, not the
+    // drawn text, so it is the same wherever the row appears.
+    Accessible.role: Accessible.Button
+    Accessible.name: [Logic.singleLine(event.title) || "(No title)",
+                      event.allDay ? "all day" : Logic.formatTime(event.start, timeFormat),
+                      Logic.singleLine(event.calendar)]
+      .concat(metaLines).filter(function (part) { return !!part }).join(", ")
+    Accessible.onPressAction: activated()
+    activeFocusOnTab: true
+    Keys.onReturnPressed: dayEntry.activate()
+    Keys.onEnterPressed: dayEntry.activate()
+    Keys.onSpacePressed: dayEntry.activate()
+    FocusRing {}
 
-    implicitHeight: entry.implicitHeight
+    implicitHeight: Math.max(entry.implicitHeight, trailing.implicitHeight)
 
     // The ground under the whole row, so the pointer has something to land
     // on either side of the text as well as on it.
@@ -2128,11 +2350,19 @@ Panel {
       color: root.colorOf(dayEntry.event)
     }
 
+    Loader {
+      id: trailing
+      anchors.right: parent.right
+      anchors.verticalCenter: parent.verticalCenter
+      sourceComponent: dayEntry.trailingControl
+    }
+
     Column {
       id: entry
       // The same gap the list rows put between their glyph and their label.
       x: Style.space(10)
       width: dayEntry.width - Style.space(10)
+        - (trailing.width > 0 ? trailing.width + Style.spacing.md : 0)
       spacing: 0
 
       Text {
@@ -2159,6 +2389,35 @@ Panel {
         font.pixelSize: Style.font.body
       }
 
+      // The helper stopped expanding this event at its cap: a rule from
+      // someone else's calendar that repeats every second or minute.
+      Text {
+        width: parent.width
+        visible: !!dayEntry.event.capped
+        wrapMode: Text.WordWrap
+        textFormat: Text.PlainText
+        text: "Repeats too often to show every time"
+        color: root.subdued
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.caption
+      }
+
+      Repeater {
+        model: dayEntry.metaLines
+
+        Text {
+          required property string modelData
+          width: entry.width
+          wrapMode: dayEntry.wrap ? Text.WordWrap : Text.NoWrap
+          elide: dayEntry.wrap ? Text.ElideNone : Text.ElideRight
+          textFormat: Text.PlainText
+          text: modelData
+          color: root.subdued
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.caption
+        }
+      }
+
       // One line per line of the address, each elided on its own — a single
       // Text would draw every line and only trim the last.
       Repeater {
@@ -2177,10 +2436,15 @@ Panel {
       }
     }
 
-    // Declared last so it sits over the text rather than under it.
+    // Declared last so it sits over the text rather than under it — and
+    // stopping short of the trailing control, which is declared before it
+    // and would otherwise never see a click of its own.
     MouseArea {
       id: entryArea
-      anchors.fill: parent
+      anchors.left: parent.left
+      anchors.top: parent.top
+      anchors.bottom: parent.bottom
+      anchors.right: trailing.width > 0 ? trailing.left : parent.right
       hoverEnabled: true
       cursorShape: Qt.PointingHandCursor
       onClicked: dayEntry.activated()
@@ -2383,6 +2647,88 @@ Panel {
     seedView()
   }
 
+  // The keyboard walks the panel's controls in the order Qt lays them out
+  // (activeFocusOnTab), so a control added later joins without a list to keep.
+  // A focused control gets each key first; what it leaves (Tab from the
+  // catcher, Enter on a row, letters) bubbles up to the catcher, which routes
+  // it from here (#2). Keys.BeforeItem only orders the catcher's own handlers.
+  function focusedItem() { return keyCatcher.Window.activeFocusItem }
+  function insideOf(item, ancestor) {
+    for (var at = item; at; at = at.parent) if (at === ancestor) return true
+    return false
+  }
+  // A field being typed in keeps its letters, arrows and Enter.
+  function typing() {
+    var item = focusedItem()
+    return !!item && item.cursorPosition !== undefined && !item.readOnly
+  }
+  // Scroll whichever list holds the item so it is on screen.
+  function revealFocused(item) {
+    for (var at = item ? item.parent : null; at; at = at.parent) {
+      if (at.contentY === undefined || at.contentItem === undefined || !at.height) continue
+      var top = item.mapToItem(at.contentItem, 0, 0).y
+      if (top < at.contentY) at.contentY = Math.max(0, top - Style.spacing.xs)
+      else if (top + item.height > at.contentY + at.height)
+        at.contentY = Math.min(Math.max(0, at.contentHeight - at.height),
+                               top + item.height - at.height + Style.spacing.xs)
+    }
+  }
+  function focusStep(step) {
+    var from = focusedItem() || keyCatcher
+    var next = from.nextItemInFocusChain(step > 0)
+    if (!next || next === keyCatcher) next = keyCatcher.nextItemInFocusChain(step > 0)
+    if (next && next !== keyCatcher && insideOf(next, keyCatcher)) {
+      next.forceActiveFocus()
+      revealFocused(next)
+    }
+  }
+  // Enter on a focused control presses it; with nothing focused it still
+  // goes to today, as it always has.
+  function activateFocused() {
+    // A field leaves Enter unhandled; it used to jump the view to today.
+    if (typing()) return
+    var item = focusedItem()
+    if (item && item !== keyCatcher && insideOf(item, keyCatcher)
+        && typeof item.activate === "function") {
+      item.activate()
+      return
+    }
+    goToday()
+  }
+  // The focused control's name, so focus comes back to it after a Repeater
+  // rebuilds its rows (a sync or a reload does): a destroyed focus item left
+  // focus above the catcher and every key went nowhere. Focus in a popup
+  // (a date picker, a dropdown) is left where it is.
+  property string lastFocusName: ""
+  function findNamed(item, name) {
+    if (!item) return null
+    if (item.objectName === name && item.activeFocusOnTab && item.visible) return item
+    var kids = item.children
+    for (var i = 0; i < kids.length; i++) {
+      var hit = findNamed(kids[i], name)
+      if (hit) return hit
+    }
+    return null
+  }
+  function focusMoved() {
+    if (!root.opened) return
+    var item = focusedItem()
+    if (item === keyCatcher) return
+    if (item && insideOf(item, keyCatcher)) {
+      if (item.objectName !== "") lastFocusName = item.objectName
+      revealFocused(item)
+      return
+    }
+    if (item && !insideOf(keyCatcher, item)) return
+    keyCatcher.forceActiveFocus()
+    var name = lastFocusName
+    if (name === "") return
+    Qt.callLater(function () {
+      var back = findNamed(keyCatcher, name)
+      if (back) { back.forceActiveFocus(); revealFocused(back) }
+    })
+  }
+
   // KeyboardPanel, not PopupCard: it is the surface Omarchy's own panels and
   // the other bar plugins use, and it is what actually maps against the bar.
   KeyboardPanel {
@@ -2400,6 +2746,8 @@ Panel {
       id: keyCatcher
       anchors.fill: parent
       onMoveRequested: function (dx, dy) {
+        // Arrows a field leaves unhandled used to step the view under it.
+        if (root.typing()) return
         if (dx !== 0) root.stepView(dx)
         // A vertical step is a bigger one of whatever the view counts in:
         // a week of days, four weeks, a year of months.
@@ -2409,7 +2757,12 @@ Panel {
           else root.stepMonth(dy * 12)
         }
       }
-      onActivateRequested: root.goToday()
+      onActivateRequested: root.activateFocused()
+
+      Connections {
+        target: keyCatcher.Window.window
+        function onActiveFocusItemChanged() { root.focusMoved() }
+      }
       // Escape peels one layer at a time: whatever is over the card goes
       // first, and only a card with nothing over it closes.
       onCloseRequested: {
@@ -2425,11 +2778,30 @@ Panel {
         else if (root.helpOpen) root.helpOpen = false
         else root.close()
       }
-      onTabRequested: function (direction) { root.switchPanel(direction) }
+      // Tab walks the panel's own controls; the bar's other panels are a
+      // click away. Before #2 it left for the next bar panel, and nothing in
+      // this one could be reached at all.
+      onTabRequested: function (direction) { root.focusStep(direction) }
       onTextKey: function (key) {
+        if (root.typing()) return
+        // The account form holds a typed password: opening anything else
+        // closes it and loses what was typed.
+        var modal = root.pendingAction !== "" || root.consentKind !== "" || !!root.pendingForget
+          || root.setupOpen
         if (key === "[") root.stepView(-1)
         else if (key === "]") root.stepView(1)
         else if (key === "t" || key === "T") root.goToday()
+        else if (modal || root.editorOpen) return
+        else if (key === "n") root.startNew()
+        else if (key === "/") {
+          root.openSearch()
+          Qt.callLater(function () { searchField.forceActiveFocus() })
+        }
+        else if (key === ",") root.toggleSettings()
+        else if (key === "a") root.toggleAlerts()
+        else if (key === "s" && root.service) root.service.sync()
+        else if (key === "e" && root.viewerOpen && root.viewerEditable) root.startEdit()
+        else if (key === "d" && root.viewerOpen && root.viewerEditable) root.requestDelete()
       }
 
       Row {
@@ -2478,7 +2850,7 @@ Panel {
               Row {
                 spacing: Style.spacing.md
 
-                Button {
+                PanelButton {
                   width: root.controlSize
                   height: root.controlSize
                   bordered: true
@@ -2490,30 +2862,119 @@ Panel {
                   onClicked: root.toggleSearch()
                 }
 
-                Button {
+                // The reminders already raised, and any that came while
+                // nobody was looking. The count is of what has not been
+                // read, and goes the moment the list is opened.
+                Item {
                   width: root.controlSize
                   height: root.controlSize
-                  bordered: true
-                  iconText: "\uf021"
-                  // The glyph turns while the sync runs, which is the only
-                  // sign a warm sync gives: it answers in well under a second.
-                  iconSpinning: !!(root.service && root.service.syncing)
-                  tooltipText: "Sync now"
-                  foreground: root.foreground
-                  fontFamily: root.fontFamily
-                  onClicked: if (root.service) root.service.sync()
+
+                  PanelButton {
+                    anchors.fill: parent
+                    bordered: true
+                    iconText: "\uf0f3"
+                    tooltipText: root.service && root.service.alertsUnseen > 0
+                      ? Logic.plural(root.service.alertsUnseen, "new alert")
+                      : "Alerts"
+                    selected: root.alertsOpen
+                    foreground: root.foreground
+                    fontFamily: root.fontFamily
+                    onClicked: root.toggleAlerts()
+                  }
+
+                  // Over the bell's corner, and inverted, so a count reads
+                  // at a glance against whatever the theme's colours are.
+                  Rectangle {
+                    id: alertBadge
+                    visible: !!root.service && root.service.alertsUnseen > 0
+                      && !root.alertsOpen
+                    anchors.right: parent.right
+                    anchors.top: parent.top
+                    anchors.rightMargin: -Style.space(3)
+                    anchors.topMargin: -Style.space(3)
+                    width: Math.max(Style.space(14),
+                                    alertCount.implicitWidth + Style.space(6))
+                    height: Style.space(14)
+                    radius: height / 2
+                    color: root.foreground
+
+                    Text {
+                      id: alertCount
+                      anchors.centerIn: parent
+                      textFormat: Text.PlainText
+                      text: root.service
+                        ? Logic.alertCountLabel(root.service.alertsUnseen) : ""
+                      color: Color.popups.background
+                      font.family: root.fontFamily
+                      font.pixelSize: Style.font.caption
+                      font.bold: true
+                    }
+                  }
                 }
 
-                Button {
+                // Sync and Settings live behind this one: the header has
+                // room for three controls across, and neither of those is
+                // reached often enough to hold a place of its own.
+                Item {
                   width: root.controlSize
                   height: root.controlSize
-                  bordered: true
-                  iconText: "\uf013"
-                  tooltipText: "Settings"
-                  selected: root.settingsOpen
-                  foreground: root.foreground
-                  fontFamily: root.fontFamily
-                  onClicked: root.toggleSettings()
+
+                  PanelButton {
+                    anchors.fill: parent
+                    bordered: true
+                    // A sync is the one thing behind here that takes any
+                    // visible time, so the button turns while it runs
+                    // rather than shutting the only sign of it in a menu.
+                    iconText: root.service && root.service.syncing
+                      ? "\uf021" : "\uf141"
+                    iconSpinning: !!(root.service && root.service.syncing)
+                    tooltipText: "More"
+                    selected: moreMenu.opened || root.settingsOpen
+                    foreground: root.foreground
+                    fontFamily: root.fontFamily
+                    onClicked: moreMenu.opened ? moreMenu.close() : moreMenu.open()
+                  }
+
+                  MenuPopup {
+                    id: moreMenu
+                    // Hung from the button's right edge, since the button is
+                    // the last thing on the row and the menu is wider.
+                    x: root.controlSize - width
+                    y: root.controlSize + Style.spacing.xxs
+                    width: Style.space(190)
+
+                    // Read once as it opens: a note counting minutes would
+                    // otherwise sit at whatever it said when it was built.
+                    property string syncNote: ""
+                    onOpened: syncNote = Logic.syncedLine(
+                      root.service ? root.service.lastSync : 0,
+                      !!(root.service && root.service.syncing),
+                      root.today.getTime())
+
+                    contentItem: Column {
+                      spacing: Style.spacing.labelGap
+
+                      MenuRow {
+                        width: moreMenu.availableWidth
+                        label: "Sync now"
+                        note: moreMenu.syncNote
+                        onActivated: {
+                          moreMenu.close()
+                          if (root.service) root.service.sync()
+                        }
+                      }
+
+                      MenuRow {
+                        width: moreMenu.availableWidth
+                        label: "Settings"
+                        chosen: root.settingsOpen
+                        onActivated: {
+                          moreMenu.close()
+                          root.toggleSettings()
+                        }
+                      }
+                    }
+                  }
                 }
               }
             }
@@ -2528,7 +2989,7 @@ Panel {
           // Fills what the hero and the footer leave, so a second account or
           // a long list of calendars scrolls instead of growing the card.
           Scroller {
-            visible: !root.setupOpen && !root.settingsOpen && !root.searchOpen
+            visible: !root.setupOpen && !root.settingsOpen && !root.searchOpen && !root.alertsOpen
             anchors.top: sidebarHead.bottom
             anchors.bottom: sidebarFoot.top
             anchors.topMargin: root.halfRuleGap
@@ -2583,7 +3044,7 @@ Panel {
               }
             }
 
-            Button {
+            PanelButton {
               id: accountEdit
               anchors.right: parent.right
               anchors.verticalCenter: parent.verticalCenter
@@ -2778,6 +3239,141 @@ Panel {
 
           // Pinned, like the hero above it: the settings scroll under their
           // own title rather than carrying it off the top.
+          // The alerts list, where search and settings go: the column a
+          // list takes over when it has more to say than a row.
+          Column {
+            id: alertsHead
+            visible: root.alertsOpen
+            anchors.top: sidebarHead.bottom
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.topMargin: root.halfRuleGap
+            spacing: Style.spacing.md
+
+            PanelButton {
+              width: sidebar.width
+              height: root.controlSize
+              bordered: true
+              iconText: "\uf053"
+              text: "Back to calendars"
+              foreground: root.foreground
+              fontFamily: root.fontFamily
+              onClicked: root.closeAlerts()
+            }
+
+            Item { width: 1; height: Math.max(0, root.halfRuleGap - Style.spacing.md * 2) }
+
+            Rule { width: sidebar.width }
+
+            Item { width: 1; height: Math.max(0, root.halfRuleGap - Style.spacing.md * 2) }
+
+            Item {
+              width: sidebar.width
+              implicitHeight: Math.max(alertsTitle.implicitHeight, clearAlerts.height)
+
+              DaySection {
+                id: alertsTitle
+                anchors.left: parent.left
+                anchors.right: clearAlerts.left
+                anchors.rightMargin: Style.spacing.md
+                anchors.verticalCenter: parent.verticalCenter
+                title: "ALERTS"
+                subtitle: Logic.alertsSummary(
+                  root.alertRows.length,
+                  !!(root.service && root.service.alertsEnabled))
+              }
+
+              PanelButton {
+                id: clearAlerts
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                visible: root.alertRows.length > 0
+                height: root.controlSize
+                width: Math.max(root.controlSize, implicitWidth)
+                bordered: true
+                text: "Clear all"
+                foreground: root.subdued
+                fontFamily: root.fontFamily
+                onClicked: if (root.service) root.service.clearAlert("")
+              }
+            }
+
+            Item { width: 1; height: Math.max(0, root.halfRuleGap - Style.spacing.md * 2) }
+
+            Rule { width: sidebar.width }
+          }
+
+          Scroller {
+            id: alertsPane
+            visible: root.alertsOpen
+            anchors.top: alertsHead.bottom
+            anchors.bottom: parent.bottom
+            anchors.topMargin: root.ruleGap
+            anchors.bottomMargin: root.ruleGap
+            contentHeight: alertsList.implicitHeight
+
+            Column {
+              id: alertsList
+              width: sidebar.width
+              spacing: Style.spacing.md * 2
+
+              // Said where the rows would be, since an empty list is the
+              // ordinary state of this column rather than a fault.
+              Text {
+                width: sidebar.width
+                visible: root.alertRows.length === 0
+                wrapMode: Text.WordWrap
+                textFormat: Text.PlainText
+                text: Logic.alertsEmptyLine(!!(root.service && root.service.alertsEnabled))
+                color: root.subdued
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption
+              }
+
+              Repeater {
+                model: root.alertRows
+
+                // Each row carries the line above it, so the rule travels
+                // with the row the way the search list's travels with its
+                // day — and the first has none, the heading's being right
+                // above it already.
+                Column {
+                  required property var modelData
+                  required property int index
+                  width: sidebar.width
+                  spacing: Style.spacing.md * 2
+
+                  Rule {
+                    width: parent.width
+                    visible: index > 0
+                  }
+
+                  DayEntry {
+                    width: sidebar.width
+                    event: modelData.event
+                    metaLines: modelData.metaLines
+                    timeFormat: root.timeFormat
+                    wrap: root.wrapEvents
+                    onActivated: root.openAlert(modelData)
+
+                    trailingControl: Component {
+                      PanelButton {
+                        width: root.controlSize
+                        height: root.controlSize
+                        bordered: true
+                        iconText: "\uf00d"
+                        tooltipText: "Clear this alert"
+                        foreground: root.subdued
+                        fontFamily: root.fontFamily
+                        onClicked: if (root.service) root.service.clearAlert(modelData.key)
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+
           Column {
             id: settingsHead
             visible: root.settingsOpen
@@ -2791,7 +3387,7 @@ Panel {
             // settings have no Save, so this is the only thing the foot would
             // have held, and it reads as a step back from the card's own
             // header rather than as an action on the settings below it.
-            Button {
+            PanelButton {
               width: sidebar.width
               height: root.controlSize
               bordered: true
@@ -2890,7 +3486,7 @@ Panel {
                 width: parent.width
                 spacing: Style.spacing.md
 
-                Button {
+                PanelButton {
                   width: (parent.width - parent.spacing) / 2
                   // Both the height every other button on the card takes.
                   // omedia sizes its changing button off its fixed one, which
@@ -2909,7 +3505,7 @@ Panel {
                   onClicked: if (root.service) root.service.checkForUpdate()
                 }
 
-                Button {
+                PanelButton {
                   id: notesButton
                   width: (parent.width - parent.spacing) / 2
                   height: root.controlSize
@@ -2925,7 +3521,7 @@ Panel {
               }
 
               // Only when there is one, and only until it is waved off.
-              Button {
+              PanelButton {
                 width: parent.width
                 height: root.controlSize
                 bordered: true
@@ -2996,7 +3592,7 @@ Panel {
                     font.pixelSize: Style.font.caption
                   }
 
-                  Button {
+                  PanelButton {
                     id: copyUpdateCommand
                     anchors.right: parent.right
                     anchors.rightMargin: Style.space(6)
@@ -3165,6 +3761,23 @@ Panel {
 
               // ------------------------------------------------- contacts
 
+              PanelSectionHeader { width: parent.width; text: "ALERTS" }
+
+              // Off, nothing is raised, recorded or listed.
+              SettingSwitch {
+                label: "Desktop alerts"
+                hint: root.service && root.service.alertsError !== ""
+                  ? root.service.alertsError
+                  : "An event\u2019s alarms are shown on the desktop and kept "
+                    + "in the bell\u2019s list. Calendars that are not shown "
+                    + "are silent."
+                checked: !!root.service && root.service.alertsEnabled
+                onToggled: if (root.service)
+                  root.service.setSetting("alertsEnabled", !root.service.alertsEnabled)
+              }
+
+              FormRule { }
+
               PanelSectionHeader { width: parent.width; text: "CONTACTS" }
 
               // On asks first, in so many words; off deletes what was kept.
@@ -3181,7 +3794,7 @@ Panel {
                 }
               }
 
-              Button {
+              PanelButton {
                 visible: !!root.service && root.service.contactsEnabled
                 width: parent.width
                 height: root.controlSize
@@ -3456,6 +4069,15 @@ Panel {
                 width: parent.width
                 wrapMode: Text.WordWrap
                 text: "Set up an app-specific password."
+                function activate() { root.helpOpen = true }
+                Accessible.role: Accessible.Link
+                Accessible.name: text
+                Accessible.onPressAction: activate()
+                activeFocusOnTab: true
+                Keys.onReturnPressed: helpLink.activate()
+                Keys.onEnterPressed: helpLink.activate()
+                Keys.onSpacePressed: helpLink.activate()
+                FocusRing {}
                 color: Color.accent
                 font.family: root.fontFamily
                 font.pixelSize: Style.font.caption
@@ -3551,7 +4173,7 @@ Panel {
                 // A sibling of the field, not a child of it: `enabled`
                 // propagates down in QML, so a button inside the disabled box
                 // is disabled too and never sees the click.
-                Button {
+                PanelButton {
                   id: reveal
                   visible: root.setupPasswordHeld
                   anchors.right: passwordField.right
@@ -3570,7 +4192,7 @@ Panel {
                   }
                 }
 
-                Button {
+                PanelButton {
                   id: changeKey
                   visible: root.setupPasswordHeld
                   anchors.right: parent.right
@@ -3588,7 +4210,7 @@ Panel {
               }
             }
 
-            Button {
+            PanelButton {
               width: sidebar.width
               height: root.controlSize
               bordered: true
@@ -3647,7 +4269,7 @@ Panel {
 
             // Removing the account is its own act, and a confirmed one: it
             // takes the calendars and the stored password with it.
-            Button {
+            PanelButton {
               visible: root.setupEditing
               width: sidebar.width
               height: root.controlSize
@@ -3733,6 +4355,17 @@ Panel {
                   required property var modelData
                   readonly property bool on:
                     root.setupSelection[modelData.url] !== false
+                  function activate() { root.requestToggle(modelData) }
+                  Accessible.role: Accessible.CheckBox
+                  Accessible.checkable: true
+                  Accessible.checked: on
+                  Accessible.name: modelData.name || ""
+                  Accessible.onPressAction: activate()
+                  activeFocusOnTab: true
+                  Keys.onReturnPressed: choice.activate()
+                  Keys.onEnterPressed: choice.activate()
+                  Keys.onSpacePressed: choice.activate()
+                  FocusRing {}
 
                   width: sidebar.width
                   height: Style.space(36)
@@ -3824,17 +4457,17 @@ Panel {
 
             Rule {
               width: sidebar.width
-              visible: !root.settingsOpen && !root.searchOpen
+              visible: !root.settingsOpen && !root.searchOpen && !root.alertsOpen
             }
 
             Item {
               width: 1
-              visible: !root.settingsOpen && !root.searchOpen
+              visible: !root.settingsOpen && !root.searchOpen && !root.alertsOpen
               height: Math.max(0, root.ruleGap - Style.spacing.md * 2)
             }
 
-            Button {
-              visible: !root.setupOpen && !root.settingsOpen && !root.searchOpen
+            PanelButton {
+              visible: !root.setupOpen && !root.settingsOpen && !root.searchOpen && !root.alertsOpen
               width: sidebar.width
               height: root.controlSize
               bordered: true
@@ -3850,7 +4483,7 @@ Panel {
               width: sidebar.width
               spacing: Style.spacing.md
 
-              Button {
+              PanelButton {
                 width: (sidebar.width - Style.spacing.md) / 2
                 height: root.controlSize
                 bordered: true
@@ -3864,7 +4497,7 @@ Panel {
                 onClicked: root.saveSelection()
               }
 
-              Button {
+              PanelButton {
                 width: (sidebar.width - Style.spacing.md) / 2
                 height: root.controlSize
                 bordered: true
@@ -3927,7 +4560,7 @@ Panel {
                                                            weekView.implicitWidth,
                                                            monthView.implicitWidth)
 
-                Button {
+                PanelButton {
                   id: dayView
                   width: viewGroup.cellWidth
                   height: root.controlSize
@@ -3938,7 +4571,7 @@ Panel {
                   fontFamily: root.fontFamily
                   onClicked: root.setView("Day")
                 }
-                Button {
+                PanelButton {
                   id: weekView
                   width: viewGroup.cellWidth
                   height: root.controlSize
@@ -3949,7 +4582,7 @@ Panel {
                   fontFamily: root.fontFamily
                   onClicked: root.setView("Week")
                 }
-                Button {
+                PanelButton {
                   id: monthView
                   width: viewGroup.cellWidth
                   height: root.controlSize
@@ -3967,7 +4600,7 @@ Panel {
               Row {
                 spacing: Style.spacing.md
 
-                Button {
+                PanelButton {
                   width: root.controlSize
                   height: root.controlSize
                   bordered: true
@@ -3979,7 +4612,7 @@ Panel {
                   fontFamily: root.fontFamily
                   onClicked: root.stepView(-1)
                 }
-                Button {
+                PanelButton {
                   height: root.controlSize
                   bordered: true
                   text: "Today"
@@ -3987,7 +4620,7 @@ Panel {
                   fontFamily: root.fontFamily
                   onClicked: root.goToday()
                 }
-                Button {
+                PanelButton {
                   width: root.controlSize
                   height: root.controlSize
                   bordered: true
@@ -4003,7 +4636,7 @@ Panel {
                 // something on the right of it.
                 VRule { height: root.controlSize }
 
-                Button {
+                PanelButton {
                   width: root.controlSize
                   height: root.controlSize
                   bordered: true
@@ -4186,7 +4819,10 @@ Panel {
                         Text {
                           anchors.centerIn: parent
                           text: modelData.day
-                          color: modelData.isToday ? Color.popups.background
+                          // Today's number sits on the accent: checked like
+                          // every other pair, since a light accent could hide it.
+                          color: modelData.isToday
+                               ? Logic.ensureContrast(Color.popups.background, Color.accent, 4.5)
                                : modelData.inMonth ? root.foreground : root.subdued
                           font.family: root.fontFamily
                           font.pixelSize: Style.font.body
@@ -4226,7 +4862,7 @@ Panel {
                               anchors.verticalCenter: parent.verticalCenter
                               width: root.cellWidth - Style.space(20)
                               elide: Text.ElideRight
-                              text: Logic.singleLine(bucket.timed[index].title)
+                              text: Logic.chipTitle(bucket.timed[index])
                               color: root.foreground
                               font.family: root.fontFamily
                               font.pixelSize: Style.font.caption
@@ -4283,7 +4919,7 @@ Panel {
                       elide: Text.ElideRight
                       // A bar continuing from the previous week reads as one.
                       text: (modelData.continuesBefore ? "◂ " : "")
-                            + Logic.singleLine(modelData.event.title)
+                            + Logic.chipTitle(modelData.event)
                       color: root.foreground
                       font.family: root.fontFamily
                       font.pixelSize: Style.font.caption
@@ -4348,7 +4984,7 @@ Panel {
                     verticalAlignment: Text.AlignVCenter
                     elide: Text.ElideRight
                     textFormat: Text.PlainText
-                    text: Logic.singleLine(modelData.title)
+                    text: Logic.chipTitle(modelData)
                     color: root.foreground
                     font.family: root.fontFamily
                     font.pixelSize: Style.font.caption
@@ -4489,7 +5125,7 @@ Panel {
                                  - Style.spacing.xs
                           elide: Text.ElideRight
                           textFormat: Text.PlainText
-                          text: Logic.singleLine(modelData.event.title)
+                          text: Logic.chipTitle(modelData.event)
                           color: root.foreground
                           font.family: root.fontFamily
                           font.pixelSize: Style.font.caption
@@ -4817,7 +5453,7 @@ Panel {
                           verticalAlignment: Text.AlignVCenter
                           elide: Text.ElideRight
                           textFormat: Text.PlainText
-                          text: Logic.singleLine(modelData.title)
+                          text: Logic.chipTitle(modelData)
                           color: root.foreground
                           font.family: root.fontFamily
                           font.pixelSize: Style.font.caption
@@ -4878,7 +5514,7 @@ Panel {
                                    - Style.spacing.xxs
                             elide: Text.ElideRight
                             textFormat: Text.PlainText
-                            text: Logic.singleLine(modelData.event.title)
+                            text: Logic.chipTitle(modelData.event)
                             color: root.foreground
                             font.family: root.fontFamily
                             font.pixelSize: Style.font.caption
@@ -4934,7 +5570,11 @@ Panel {
             visible: !!(root.service && root.service.error)
             width: calendarColumn.width
             wrapMode: Text.WordWrap
+            // Server text: never read as markup.
+            textFormat: Text.PlainText
             text: root.service ? root.service.error : ""
+            Accessible.role: Accessible.AlertMessage
+            Accessible.name: text
             color: root.danger
             font.family: root.fontFamily
             font.pixelSize: Style.font.caption
@@ -4981,7 +5621,7 @@ Panel {
                 font.pixelSize: Style.font.caption
               }
 
-              Button {
+              PanelButton {
                 id: dismissProblem
                 anchors.right: parent.right
                 anchors.verticalCenter: parent.verticalCenter
@@ -4995,6 +5635,19 @@ Panel {
                 onClicked: root.service.dismissPending(modelData.id)
               }
             }
+          }
+          // The keys, said once, small: nothing else in the card tells a
+          // keyboard user that any of these exist (#2).
+          Text {
+            width: calendarColumn.width
+            topPadding: Style.spacing.md
+            wrapMode: Text.WordWrap
+            textFormat: Text.PlainText
+            text: "Tab moves · Enter opens · \u2190\u2192 days · t today · n new · / search"
+                + " · a alerts · s sync · , settings · e edit · d delete"
+            color: root.subdued
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.caption
           }
         }
 
@@ -5034,7 +5687,7 @@ Panel {
               meta: Logic.formatDayLabel(root.selectedKey)
 
               trailingControl: Component {
-                Button {
+                PanelButton {
                   // Nothing to set while the viewer has the column: the one
                   // choice here is about the list it replaced.
                   visible: !root.viewerOpen
@@ -5184,7 +5837,7 @@ Panel {
 
               Item { width: 1; height: root.halfRuleGap }
 
-              Button {
+              PanelButton {
                 width: daySidebar.width
                 height: root.controlSize
                 bordered: true
@@ -5352,6 +6005,11 @@ Panel {
               }
 
               DetailField {
+                label: "Invitation"
+                lines: Logic.invitationLines(root.viewerEvent)
+              }
+
+              DetailField {
                 label: "Travel time"
                 lines: {
                   var minutes = root.viewerEvent && !root.viewerEvent.allDay
@@ -5461,7 +6119,7 @@ Panel {
                     font.pixelSize: Style.font.caption
             }
 
-            Button {
+            PanelButton {
               id: copyViewerLink
               anchors.right: openViewerLink.visible
                 ? openViewerLink.left : parent.right
@@ -5480,7 +6138,7 @@ Panel {
                 ["wl-copy", "--", parent.parent.link])
             }
 
-            Button {
+            PanelButton {
               id: openViewerLink
               anchors.right: parent.right
               anchors.rightMargin: Style.space(6)
@@ -5720,7 +6378,7 @@ Panel {
                   Repeater {
                     model: Logic.dayToggles(root.weekStartDay)
 
-                    Button {
+                    PanelButton {
                       required property var modelData
                       width: (dayRow.width - dayRow.spacing * 6) / 7
                       height: root.controlSize
@@ -6017,7 +6675,7 @@ Panel {
                       }
                     }
 
-                    Button {
+                    PanelButton {
                       id: removeInviteeButton
                       visible: root.canInviteHere
                       anchors.right: parent.right
@@ -6081,7 +6739,7 @@ Panel {
                       }
                     }
 
-                    Button {
+                    PanelButton {
                       id: addInviteeButton
                       width: root.controlSize
                       height: root.fieldHeight
@@ -6135,7 +6793,7 @@ Panel {
                 // them on. It asks; it does not switch anything by itself.
                 // Bordered like every other button on the card, so its box
                 // is the edge the section ends on rather than empty padding.
-                Button {
+                PanelButton {
                   visible: root.canInviteHere && !!root.service && !root.service.contactsEnabled
                   width: parent.width
                   height: root.controlSize
@@ -6217,7 +6875,7 @@ Panel {
                 spacing: Style.space(4)
                 FormLabel { text: "Attachments" }
 
-                Button {
+                PanelButton {
                   width: parent.width
                   height: root.controlSize
                   bordered: true
@@ -6254,7 +6912,7 @@ Panel {
                       font.pixelSize: Style.font.bodySmall
                     }
 
-                    Button {
+                    PanelButton {
                       id: removeAttachmentButton
                       anchors.right: parent.right
                       anchors.verticalCenter: parent.verticalCenter
@@ -6363,12 +7021,65 @@ Panel {
 
             Item { width: 1; height: Math.max(0, root.ruleGap - Style.spacing.md * 2) }
 
+            // An invitation is answered here; the row below still edits,
+            // copies or deletes this account's own copy of it.
+            Row {
+              id: replyRow
+              visible: !root.editorOpen && root.viewerInvitation
+              width: parent.width
+              spacing: Style.spacing.md
+
+              Repeater {
+                model: Logic.replyOptions()
+
+                PanelButton {
+                  required property var modelData
+                  width: (replyRow.width - Style.spacing.md * 2) / 3
+                  height: root.controlSize
+                  bordered: true
+                  iconText: modelData.value === "ACCEPTED" ? "\uf00c"
+                    : modelData.value === "DECLINED" ? "\uf00d" : "\uf059"
+                  text: modelData.label
+                  tooltipText: modelData.hint
+                  // The answer already given reads as chosen, not as gone.
+                  selected: !!root.viewerEvent
+                    && String(root.viewerEvent.myStatus) === modelData.value
+                  enabled: !(root.service && root.service.writing)
+                  opacity: enabled ? 1.0 : 0.4
+                  foreground: modelData.value === "DECLINED" ? root.danger : root.foreground
+                  fontFamily: root.fontFamily
+                  onClicked: root.reply(modelData.value)
+                }
+              }
+            }
+
+            // Answering and editing are two different things to do with the
+            // same event, so the rows do not read as one bank of buttons.
+            // The same air either side of the line as the rule above it,
+            // which the column's own spacing alone does not give.
+            Item {
+              visible: replyRow.visible
+              width: 1
+              height: Math.max(0, root.ruleGap - Style.spacing.md * 2)
+            }
+
+            Rule {
+              width: parent.width
+              visible: replyRow.visible
+            }
+
+            Item {
+              visible: replyRow.visible
+              width: 1
+              height: Math.max(0, root.ruleGap - Style.spacing.md * 2)
+            }
+
             Row {
               visible: !root.editorOpen
               width: parent.width
               spacing: Style.spacing.md
 
-              Button {
+              PanelButton {
                 width: (parent.width - Style.spacing.md * 2 - root.controlSize) / 2
                 height: root.controlSize
                 bordered: true
@@ -6384,7 +7095,7 @@ Panel {
               // A copy, as a new event: open as soon as the event's detail
               // is in, and whatever calendar it is in — a read-only one's
               // events can still be copied into a calendar of one's own.
-              Button {
+              PanelButton {
                 width: (parent.width - Style.spacing.md * 2 - root.controlSize) / 2
                 height: root.controlSize
                 bordered: true
@@ -6401,7 +7112,7 @@ Panel {
               // Square, a glyph and its tooltip: the one action here that
               // asks before it does anything, so it can spare its label to
               // give Edit and Duplicate room for theirs.
-              Button {
+              PanelButton {
                 width: root.controlSize
                 height: root.controlSize
                 bordered: true
@@ -6420,7 +7131,7 @@ Panel {
               width: parent.width
               spacing: Style.spacing.md
 
-              Button {
+              PanelButton {
                 width: (parent.width - Style.spacing.md) / 2
                 height: root.controlSize
                 bordered: true
@@ -6437,7 +7148,7 @@ Panel {
                 onClicked: root.requestSave()
               }
 
-              Button {
+              PanelButton {
                 width: (parent.width - Style.spacing.md) / 2
                 height: root.controlSize
                 bordered: true
@@ -6536,7 +7247,7 @@ Panel {
               meta: "iCloud"
 
               trailingControl: Component {
-                Button {
+                PanelButton {
                   width: root.controlSize
                   height: root.controlSize
                   bordered: true
@@ -6639,7 +7350,7 @@ Panel {
                     font.pixelSize: Style.font.caption
                   }
 
-                  Button {
+                  PanelButton {
                     id: copyLink
                     anchors.right: openLink.left
                     anchors.rightMargin: Style.space(6)
@@ -6655,7 +7366,7 @@ Panel {
                     onClicked: Quickshell.execDetached(["wl-copy", "--", modelData.link])
                   }
 
-                  Button {
+                  PanelButton {
                     id: openLink
                     anchors.right: parent.right
                     anchors.rightMargin: Style.space(6)
@@ -6748,7 +7459,7 @@ Panel {
             width: parent.width
             spacing: Style.spacing.md
 
-            Button {
+            PanelButton {
               width: (parent.width - Style.spacing.md) / 2
               height: root.controlSize
               bordered: true
@@ -6759,7 +7470,7 @@ Panel {
               onClicked: root.confirmForget()
             }
 
-            Button {
+            PanelButton {
               width: (parent.width - Style.spacing.md) / 2
               height: root.controlSize
               bordered: true
@@ -6843,7 +7554,7 @@ Panel {
             width: parent.width
             spacing: Style.spacing.md
 
-            Button {
+            PanelButton {
               width: (parent.width - Style.spacing.md) / 2
               height: root.controlSize
               bordered: true
@@ -6854,7 +7565,7 @@ Panel {
               onClicked: root.finishAction(root.pendingAction, "")
             }
 
-            Button {
+            PanelButton {
               width: (parent.width - Style.spacing.md) / 2
               height: root.controlSize
               bordered: true
@@ -6871,7 +7582,7 @@ Panel {
           Repeater {
             model: root.pendingScopes
 
-            Button {
+            PanelButton {
               required property var modelData
               width: actionBody.width
               height: root.controlSize
@@ -6884,7 +7595,7 @@ Panel {
             }
           }
 
-          Button {
+          PanelButton {
             visible: root.pendingScopes.length > 0
             width: parent.width
             height: root.controlSize
@@ -6963,7 +7674,7 @@ Panel {
             width: parent.width
             spacing: Style.spacing.md
 
-            Button {
+            PanelButton {
               width: (parent.width - Style.spacing.md) / 2
               height: root.controlSize
               bordered: true
@@ -6976,7 +7687,7 @@ Panel {
               onClicked: root.allowConsent()
             }
 
-            Button {
+            PanelButton {
               width: (parent.width - Style.spacing.md) / 2
               height: root.controlSize
               bordered: true

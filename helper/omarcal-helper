@@ -21,6 +21,10 @@ has something to parse.
     agenda     [--days N]                what is coming up
     status                               health, last sync, per-calendar errors
     settings   [--set k=v ...]           UI preferences
+    alerts                               reminders already raised, newest first
+    alerts-due                           record what is due, say when the next is
+    alerts-seen                          mark the list read
+    alerts-clear [--key K]               let one go, or all of them
     watch      [--interval S]            refresh loop, one JSON line per change
 """
 
@@ -75,6 +79,11 @@ MULTIGET_BATCH = 64
 # Higher than this buys nothing and risks throttling.
 SYNC_WORKERS = 4
 MAX_EXPAND = 20000
+# Occurrences one calendar object may add to a single window. Calendar data
+# from others is untrusted: an invitation or a shared calendar can carry
+# FREQ=SECONDLY (86,400 a day), which built millions of occurrences per month
+# view. Past the cap the event stops expanding and its occurrences say so.
+MAX_OCCURRENCES = 1000
 
 KEYRING_SCHEMA = "org.omarchy.omarcal"
 
@@ -143,6 +152,13 @@ DEFAULT_SETTINGS = {
     # The calendar a new event is added to, by URL. Empty means the
     # writable calendar with the most events.
     "defaultCalendar": "",
+    # Whether an event's alarms are raised on the desktop and listed in the
+    # panel. Off, nothing is raised, recorded or listed.
+    "alertsEnabled": True,
+    # When alerts were first asked for, as unix seconds. Alarms older than
+    # this are never announced, so switching them on does not replay every
+    # alarm already in the cache.
+    "alertsSince": 0,
 }
 
 
@@ -259,7 +275,7 @@ class DavSession:
                 self._local.pool.pop(host, None)
                 if attempt == 2:
                     raise
-        raise Failure("transport", "unreachable")
+        raise Failure("transport", "Couldn't reach iCloud. Check the connection; omarcal tries again with the next sync.")
 
     def close(self) -> None:
         for conn in getattr(self._local, "pool", {}).values():
@@ -304,7 +320,8 @@ def discover(session: DavSession, server: str = ICLOUD) -> dict:
                       "the server rejected that account and password — "
                       "iCloud needs an app-specific password, not your Apple ID password")
     if status not in (200, 207):
-        raise Failure("discovery", f"principal lookup returned HTTP {status}")
+        raise Failure("discovery", f"iCloud didn't list this account's calendars (HTTP {status}). "
+                                f"Check the sign-in in Settings, then sync again.")
 
     principal = text_of(ET.fromstring(body), ".//d:current-user-principal/d:href")
     if not principal:
@@ -440,6 +457,26 @@ CREATE TABLE IF NOT EXISTS contacts (
     email   TEXT NOT NULL,
     PRIMARY KEY (account, email)
 );
+-- Alarms whose moment has come: what was raised on the desktop, what was
+-- only recorded because it came too late to raise, and what has been read.
+-- Kept here rather than in the shell so restarting it cannot raise the same
+-- reminder a second time.
+CREATE TABLE IF NOT EXISTS alerts (
+    key          TEXT PRIMARY KEY,
+    uid          TEXT NOT NULL DEFAULT '',
+    rid          TEXT NOT NULL DEFAULT '',
+    calendar     TEXT NOT NULL DEFAULT '',
+    calendar_url TEXT NOT NULL DEFAULT '',
+    title        TEXT NOT NULL DEFAULT '',
+    at           INTEGER NOT NULL,
+    start        INTEGER NOT NULL DEFAULT 0,
+    all_day      INTEGER NOT NULL DEFAULT 0,
+    fired        INTEGER NOT NULL DEFAULT 0,
+    popped       INTEGER NOT NULL DEFAULT 0,
+    seen         INTEGER NOT NULL DEFAULT 0,
+    dismissed    INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS alerts_at ON alerts(at);
 CREATE TABLE IF NOT EXISTS contact_state (
     account   TEXT PRIMARY KEY,
     synced_at INTEGER NOT NULL DEFAULT 0,
@@ -492,7 +529,7 @@ def db() -> sqlite3.Connection:
 def accounts_of(conn) -> list[tuple[str, str]]:
     rows = list(conn.execute("SELECT user, server FROM accounts ORDER BY added, user"))
     if not rows:
-        raise Failure("no-account", "no account configured; run login first")
+        raise Failure("no-account", "No calendar account yet. Sign in from Settings.")
     return [(r[0], r[1]) for r in rows]
 
 
@@ -558,7 +595,8 @@ def fetch_calendar(session: DavSession, cal: dict, known: dict[str, str],
         token = ""
         status, body = session.request("REPORT", cal["url"], sync_report(""), depth="1")
     if status not in (200, 207):
-        return {"url": cal["url"], "ok": False, "error": f"HTTP {status}",
+        return {"url": cal["url"], "ok": False,
+                "error": f"iCloud refused this calendar (HTTP {status}). omarcal tries again with the next sync.",
                 "elapsed": round(time.monotonic() - started, 2)}
 
     root = ET.fromstring(body)
@@ -675,7 +713,11 @@ def sync_account(conn, user: str, server: str, only: str, force: bool) -> list[d
             try:
                 outcome = future.result()
             except Exception as error:  # network, XML, anything per-calendar
-                outcome = {"url": cal["url"], "ok": False, "error": str(error)[:200]}
+                outcome = {"url": cal["url"], "ok": False,
+                           "error": ("couldn't be reached. Check the connection; "
+                                     if isinstance(error, (OSError, http.client.HTTPException))
+                                     else "came back in a form omarcal couldn't read. ")
+                                    + "omarcal tries again with the next sync."}
             outcome["name"] = cal["name"]
             outcome["account"] = user
             results.append((cal, outcome))
@@ -917,34 +959,109 @@ def occurrence(comp, cal: dict, begin: int, finish: int, all_day: bool,
     return {**base_fields(comp, cal), "allDay": all_day, "rid": rid, **when}
 
 
+def ical_utc(moment: datetime):
+    return ICal.Time.new_from_string(moment.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%SZ"))
+
+
+# The most occurrences a day each frequency can produce on its own, before the
+# BY-lists finer than it multiply them.
+PER_DAY = {"SECONDLY": 86400, "MINUTELY": 1440, "HOURLY": 24}
+FINER = {"SECONDLY": (), "MINUTELY": ("BYSECOND",), "HOURLY": ("BYMINUTE", "BYSECOND")}
+COARSE = ("BYHOUR", "BYMINUTE", "BYSECOND")
+
+
+def could_flood(master, days: float) -> bool:
+    """Whether master's rules could put more than MAX_OCCURRENCES in `days`.
+
+    An upper bound from FREQ, INTERVAL and the time-of-day lists, so ordinary
+    events keep libical's single fast call; anything unreadable counts as yes.
+    """
+    total = 0.0
+    prop = master.get_first_property(ICal.PropertyKind.RRULE_PROPERTY)
+    while prop is not None:
+        try:
+            # Unfolded first: libical wraps a long rule at 75 octets, and a
+            # folded "\r\n BYHOUR" key hid the list from the count.
+            text = re.sub(r"\r?\n[ \t]", "", prop.as_ical_string()).split(":", 1)[1].strip()
+            parts = dict(item.split("=", 1) for item in text.split(";") if "=" in item)
+            freq = parts.get("FREQ", "").upper()
+            interval = max(1, int(parts.get("INTERVAL", "1")))
+        except Exception:
+            return True
+        # INTERVAL thins only the sub-daily frequencies evenly. A yearly rule
+        # with INTERVAL=10000 still puts every BY-list hit into its one month,
+        # so dividing would let it past (review, #6).
+        per_day = PER_DAY[freq] / interval if freq in PER_DAY else 1
+        for key in FINER.get(freq, COARSE):
+            if key in parts:
+                per_day *= len(parts[key].split(","))
+        total += per_day * (days + 1)
+        prop = master.get_next_property(ICal.PropertyKind.RRULE_PROPERTY)
+    # A list of dates can flood as well as a rule can.
+    total += master.count_properties(ICal.PropertyKind.RDATE_PROPERTY)
+    return total > MAX_OCCURRENCES
+
+
+def recurrences(master, start: datetime, end: datetime, visit) -> bool:
+    """Call visit(span) for each occurrence of master in [start, end), at most
+    MAX_OCCURRENCES times; True when the cap cut the expansion short.
+
+    libical ignores the callback's return value, and its cost is the number of
+    occurrences in the window it is given, so a cap inside one call still pays
+    for all 2.6 million of a month of FREQ=SECONDLY. The window is walked in
+    short steps instead (an hour, doubling up to a day), stopping at the cap.
+    An occurrence that crosses a step boundary is reported by both steps, so
+    starts already seen are skipped.
+    """
+    seen: set = set()
+    days = (end - start).total_seconds() / 86400
+    # Ordinary rules in one call: walking in steps costs about seven times as
+    # much, which a month of a few hundred events notices.
+    step = timedelta(hours=1) if could_flood(master, days) else end - start
+    lower = start
+    while lower < end:
+        upper = min(lower + step, end)
+
+        def collect(_comp, span, _data):
+            begin = span.get_start()
+            if begin in seen or len(seen) >= MAX_OCCURRENCES:
+                return True
+            seen.add(begin)
+            visit(span)
+            return True
+
+        try:
+            master.foreach_recurrence(ical_utc(lower), ical_utc(upper), collect, None)
+        except Exception:
+            return False
+        if len(seen) >= MAX_OCCURRENCES:
+            return True
+        lower = upper
+        step = min(step * 2, timedelta(days=1))
+    return False
+
+
 def expand(ics: str, cal: dict, start: datetime, end: datetime, out: list) -> None:
     """Expand one calendar object into the occurrences inside [start, end)."""
     parsed = parse_ics(ics)
     if parsed is None:
         return
     master, overrides = split_master_overrides(parsed, vevents(parsed))
-    win_start = ICal.Time.new_from_string(
-        start.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    )
-    win_end = ICal.Time.new_from_string(
-        end.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    )
 
     if master is not None:
         all_day = master.get_dtstart().is_date()
+        mine: list = []
 
-        def collect(_comp, span, _data):
+        def collect(span):
             begin = span.get_start()
             # The override replaces this slot and is emitted below.
-            if begin in overrides:
-                return True
-            out.append(occurrence(master, cal, begin, span.get_end(), all_day))
-            return True
+            if begin not in overrides:
+                mine.append(occurrence(master, cal, begin, span.get_end(), all_day))
 
-        try:
-            master.foreach_recurrence(win_start, win_end, collect, None)
-        except Exception:
-            pass
+        if recurrences(master, start, end, collect):
+            for item in mine:
+                item["capped"] = True
+        out.extend(mine)
 
     lower, upper = int(start.timestamp()), int(end.timestamp())
     for rid_at, comp in overrides.items():
@@ -993,9 +1110,12 @@ def next_occurrence(parsed, comp) -> tuple[int, int]:
 
 def visible_calendars(conn) -> dict[str, dict]:
     return {
-        row[0]: {"url": row[0], "name": row[1], "color": row[2], "readonly": bool(row[3])}
+        row[0]: {"url": row[0], "name": row[1], "color": row[2], "readonly": bool(row[3]),
+                 # Whose calendar it is: an event's invitation list is read
+                 # against this account to find this account's own answer.
+                 "account": row[4]}
         for row in conn.execute(
-            "SELECT url, name, color, readonly FROM calendars WHERE enabled=1"
+            "SELECT url, name, color, readonly, account FROM calendars WHERE enabled=1"
         )
     }
 
@@ -1050,6 +1170,17 @@ def strip_mailto(value: str) -> str:
     # Any case: some servers write MAILTO:, and an organiser read with its
     # scheme still on never matches the account it belongs to.
     return re.sub(r"(?i)^mailto:", "", (value or "").strip())
+
+
+def sameish(one: str, two: str) -> bool:
+    return bool(one) and bool(two) and strip_mailto(one).lower() == strip_mailto(two).lower()
+
+
+def is_attendee(prop, me: str) -> bool:
+    """Whether an ATTENDEE is this account: by its address, or by the EMAIL
+    parameter iCloud keeps it in when the value is a principal path."""
+    return (sameish(prop.get_value_as_string() or "", me)
+            or sameish(prop.get_parameter_as_string("EMAIL") or "", me))
 
 
 def organizer_of(comp) -> str:
@@ -1221,16 +1352,21 @@ def event_detail(conn, uid: str, rid: str, at: str = "") -> dict:
             "endWall": wall_in(shown + (finish - begin), end_zone),
         })
 
+    me = cal.get("account", "")
+    mine = ""
     attendees = []
     attendee_list = []
     prop = chosen.get_first_property(ICal.PropertyKind.ATTENDEE_PROPERTY)
     while prop is not None:
         address = strip_mailto(prop.get_value_as_string() or "")
         attendees.append(address)
+        status = (prop.get_parameter_as_string("PARTSTAT") or "NEEDS-ACTION").upper()
+        if is_attendee(prop, me):
+            mine = status
         attendee_list.append({
             "email": address,
             "name": prop.get_parameter_as_string("CN") or "",
-            "status": (prop.get_parameter_as_string("PARTSTAT") or "NEEDS-ACTION").upper(),
+            "status": status,
             "role": (prop.get_parameter_as_string("ROLE") or "").upper(),
         })
         prop = chosen.get_next_property(ICal.PropertyKind.ATTENDEE_PROPERTY)
@@ -1256,6 +1392,11 @@ def event_detail(conn, uid: str, rid: str, at: str = "") -> dict:
         "organizer": organizer_of(chosen),
         "attendees": attendees,
         "attendeeList": attendee_list,
+        # An invitation: this account is on the list, and somebody else
+        # organises it. The reply is this account's own PARTSTAT.
+        "me": me,
+        "myStatus": mine,
+        "invited": bool(mine) and not sameish(organizer_of(chosen), me),
         "attachments": attachments_of(chosen),
         "place": place_of(chosen),
         # Apple's travel time: the plain duration it blocks out before the
@@ -2170,6 +2311,56 @@ def plan_save(ics: str, request: dict, zones: Zones) -> list[dict]:
              "primary": True}]
 
 
+REPLIES = ("ACCEPTED", "TENTATIVE", "DECLINED")
+
+
+def set_partstat(comp, me: str, status: str) -> bool:
+    """This account's own answer on one component; every other attendee is
+    left exactly as they are. libical sets the parameter, because a line
+    split by hand breaks on a colon inside quotes (CN="Bob: Home")."""
+    changed = False
+    for prop in props_of(comp, ICal.PropertyKind.ATTENDEE_PROPERTY):
+        if not is_attendee(prop, me):
+            continue
+        # Answered, so the server need not ask again.
+        prop.remove_parameter_by_name("RSVP")
+        prop.set_parameter_from_string("PARTSTAT", status)
+        changed = True
+    return changed
+
+
+def plan_reply(ics: str, request: dict) -> list[dict]:
+    """Answering an invitation: this account's PARTSTAT on its own copy of
+    the event, which the server passes to the organiser (RFC 6638). The
+    SEQUENCE is left alone — an answer is not a change to the event — and
+    every occurrence is answered, since the invitation is to the event."""
+    status = str(request.get("reply") or "").upper()
+    if status not in REPLIES:
+        raise Failure("usage", f"a reply is one of {', '.join(REPLIES)}")
+    parsed = parse_ics(ics)
+    if parsed is None:
+        raise Failure("parse", "the stored event could not be read to answer it")
+    me = request.get("me") or ""
+    answered = False
+    for comp in vevents(parsed):
+        if set_partstat(comp, me, status):
+            stamp(comp, sequence=False)
+            answered = True
+    if not answered:
+        raise Failure("not-invited", "this account is not on that event's invitation list")
+    return [{"method": "PUT", "url": request["href"], "body": clean(parsed).as_ical_string(),
+             "ifMatch": request.get("etag") or "", "primary": True}]
+
+
+def plan_for(ics: str, request: dict, deleting: bool, zones: Zones) -> list[dict]:
+    """The writes one request comes to: a deletion, an answer, or a save."""
+    if deleting:
+        return plan_delete(ics, request, zones)
+    if request.get("reply"):
+        return plan_reply(ics, request)
+    return plan_save(ics, request, zones)
+
+
 def plan_delete(ics: str, request: dict, zones: Zones) -> list[dict]:
     """What deleting comes to: the whole object, or for one of a series, an
     excluded date (this) or an earlier end (following)."""
@@ -2207,6 +2398,8 @@ def plan_delete(ics: str, request: dict, zones: Zones) -> list[dict]:
     return [{"method": "PUT", "url": href, "body": clean(parsed).as_ical_string(), "ifMatch": etag}]
 
 
+NO_ETAG_MESSAGE = ("omarcal has no version of this event to check the change against, "
+                   "so it was not sent. Sync, then make the change again.")
 CONFLICT_MESSAGE = ("This event changed on iCloud since it was opened — on another "
                     "device, perhaps. Nothing was saved. Close it and open it again "
                     "to see the latest.")
@@ -2233,7 +2426,7 @@ def send(session: DavSession, method: str, url: str, body: bytes | None,
             session._local.pool.pop(host, None)
             if attempt == 2:
                 raise
-    raise Failure("transport", "unreachable")
+    raise Failure("transport", "Couldn't reach iCloud. Check the connection; omarcal tries again with the next sync.")
 
 
 def run_writes(session, ops: list[dict]) -> list[dict]:
@@ -2244,6 +2437,12 @@ def run_writes(session, ops: list[dict]) -> list[dict]:
     the account that URL belongs to — a move between accounts writes to two
     servers with two sets of credentials."""
     session_for = session if callable(session) else (lambda _url: session)
+    # A change to an existing object with no etag would be sent bare and
+    # overwrite whatever iCloud holds now. Refused before anything is sent,
+    # so a plan is never cut in half by it.
+    for op in ops:
+        if op["method"] in ("PUT", "DELETE") and not op.get("ifNoneMatch") and not op.get("ifMatch"):
+            raise Failure("conflict", NO_ETAG_MESSAGE)
     done = []
     for op in ops:
         session = session_for(op["url"])
@@ -2342,8 +2541,10 @@ def restore_after_attachments(session: DavSession, url: str, sent: str) -> str:
     body = clean(ours).as_ical_string()
     if body == data.decode("utf-8", "replace"):
         return ""
+    if not got.get("etag"):
+        return "the event came back without a version, so alerts and travel time were not put back"
     status, _, _ = send(session, "PUT", url, body.encode("utf-8"), {
-        "Content-Type": "text/calendar; charset=utf-8", "If-Match": got.get("etag", "")})
+        "Content-Type": "text/calendar; charset=utf-8", "If-Match": got["etag"]})
     if status == 412:
         return "the event changed on iCloud while its attachments were being saved"
     if status not in (200, 201, 204):
@@ -2419,7 +2620,7 @@ def put_row(conn, url: str, ics: str, etag: str, pending: int) -> None:
 def enqueue(conn, request: dict, deleting: bool) -> dict:
     zones = Zones(local_zone_name())
     ics = base_of(conn, request)
-    ops = plan_delete(ics, request, zones) if deleting else plan_save(ics, request, zones)
+    ops = plan_for(ics, request, deleting, zones)
     # The UID a new object was planned with is the one it is sent with, so
     # the pending object and the sent one are the same object.
     new_uid = next((op["uid"] for op in ops if op.get("uid")), "")
@@ -2546,7 +2747,7 @@ def send_event(conn, request: dict, deleting: bool) -> dict:
     ics = base_of(conn, request)
     calendar = request.get("calendarUrl") or request.get("targetCalendarUrl") or ""
     user = account_for(conn, calendar)
-    ops = plan_delete(ics, request, zones) if deleting else plan_save(ics, request, zones)
+    ops = plan_for(ics, request, deleting, zones)
 
     # What would be sent, and nothing sent: for checking a plan against a
     # real stored event without touching the server.
@@ -2830,6 +3031,311 @@ def update_check(url: str = RELEASES_API) -> dict:
         conn.close()
 
 
+# --------------------------------------------------------------------- alerts
+#
+# An event's VALARM says when to remind; this works out when that falls for
+# each occurrence, records the ones whose moment has come, and hands them to
+# the panel to raise. The record is kept here rather than in the shell so a
+# restart cannot raise the same reminder twice, nor lose the list of what was
+# raised while it was down.
+#
+# Only calendars the panel is showing are considered: unchecking a calendar
+# silences it, which is the one control there is and the one people expect.
+
+# How far ahead a firing is looked for. An alarm can lead its event by a
+# week, so the search runs well past it; a month and a half covers Apple's
+# longest offered lead with room to spare.
+ALERT_HORIZON_DAYS = 45
+# How far back a firing still counts as news after a shutdown or a sleep.
+ALERT_LOOKBACK_HOURS = 36
+# Within this of its time, a reminder still reaches the desktop; older than
+# this it is listed as missed instead, so a laptop opened after a weekend
+# does not throw a fortnight of popups at once.
+ALERT_POP_GRACE = 15 * 60
+# How many events reach the desktop at one check, once each; the rest are
+# listed. Once each, because one event can carry any number of alarms, and a
+# shared calendar's must not crowd out the person's own.
+ALERT_POP_LIMIT = 10
+# The longest lead or delay an alarm may have. Nobody asks for more, and a
+# trigger of -P800000D is past what a date can hold.
+ALERT_LEAD_LIMIT = 366 * 86400
+# The list the panel shows, and how long a row stays in it.
+ALERT_LIST_LIMIT = 50
+ALERT_KEEP_DAYS = 14
+
+# Alarms this can raise. EMAIL alarms are the server's to send, and a
+# PROCEDURE alarm is a program to run, which is not something to do on
+# someone's behalf because it arrived in a calendar.
+ALERT_ACTIONS = ("DISPLAY", "AUDIO")
+
+DURATION = re.compile(
+    r"^([+-])?P(?:(\d+)W)?(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?$")
+
+
+def duration_seconds(text: str):
+    """An iCalendar duration as seconds, negative for one written -PT15M."""
+    match = DURATION.match((text or "").strip().upper())
+    if not match:
+        return None
+    sign, weeks, days, hours, minutes, seconds = match.groups()
+    total = (int(weeks or 0) * 604800 + int(days or 0) * 86400
+             + int(hours or 0) * 3600 + int(minutes or 0) * 60 + int(seconds or 0))
+    return -total if sign == "-" else total
+
+
+def absolute_trigger(text: str):
+    """A trigger written as an instant rather than an offset."""
+    try:
+        value = (text or "").strip()
+        if value.endswith("Z"):
+            return int(datetime.strptime(value, "%Y%m%dT%H%M%SZ")
+                       .replace(tzinfo=timezone.utc).timestamp())
+        if len(value) == 15 and "T" in value:
+            return int(datetime.strptime(value, "%Y%m%dT%H%M%S")
+                       .replace(tzinfo=LOCAL_TZ).timestamp())
+    except ValueError:
+        pass
+    return None
+
+
+def alarm_plans(comp) -> list[dict]:
+    """Every alarm on a component that can be raised here.
+
+    `index` counts all of them, the way the form counts them, so an alarm
+    keeps its identity when a sibling it cannot raise sits beside it.
+    """
+    out: list[dict] = []
+    index = -1
+    alarm = comp.get_first_component(ICal.ComponentKind.VALARM_COMPONENT)
+    while alarm is not None:
+        index += 1
+        prop = alarm.get_first_property(ICal.PropertyKind.TRIGGER_PROPERTY)
+        action = (property_text(alarm, ICal.PropertyKind.ACTION_PROPERTY) or "").upper()
+        alarm = comp.get_next_component(ICal.ComponentKind.VALARM_COMPONENT)
+        if prop is None or (action and action not in ALERT_ACTIONS):
+            continue
+        raw = (prop.get_value_as_string() or "").strip()
+        at = absolute_trigger(raw)
+        if at is not None:
+            out.append({"index": index, "absolute": at})
+            continue
+        offset = duration_seconds(raw)
+        if offset is None or abs(offset) > ALERT_LEAD_LIMIT:
+            continue
+        related = (prop.get_parameter_as_string("RELATED") or "").upper()
+        out.append({"index": index, "offset": offset, "fromEnd": related == "END"})
+    return out
+
+
+def all_day_alarm(seconds: int, offset: int) -> int:
+    """When an alarm so far from an all-day event's date falls here. libical
+    gives the date as midnight UTC (see floating_date), but "9am on the day"
+    is 9am local. Added on the wall clock, so it is 9am on the day the clocks
+    change too."""
+    day = datetime.fromtimestamp(seconds, timezone.utc)
+    midnight = datetime(day.year, day.month, day.day, tzinfo=LOCAL_TZ)
+    return int((midnight + timedelta(seconds=offset)).timestamp())
+
+
+def alert_start(seconds: int, all_day: bool) -> str:
+    return floating_date(seconds) if all_day else local_iso(seconds)
+
+
+def is_off(comp, me: str) -> bool:
+    """An event that is not happening, or that this account said no to."""
+    if property_text(comp, ICal.PropertyKind.STATUS_PROPERTY).upper() == "CANCELLED":
+        return True
+    return any(is_attendee(prop, me)
+               and (prop.get_parameter_as_string("PARTSTAT") or "").upper() == "DECLINED"
+               for prop in props_of(comp, ICal.PropertyKind.ATTENDEE_PROPERTY))
+
+
+def alarm_firings(ics: str, cal: dict, start: datetime, end: datetime) -> list[dict]:
+    """When each alarm of one calendar object falls inside [start, end)."""
+    parsed = parse_ics(ics)
+    if parsed is None:
+        return []
+    master, overrides = split_master_overrides(parsed, vevents(parsed))
+    lower, upper = int(start.timestamp()), int(end.timestamp())
+    out: list[dict] = []
+
+    me = cal.get("account", "")
+    keys: set[str] = set()
+
+    def emit(comp, plans, begin, finish, all_day, rid=""):
+        for plan in plans:
+            at = plan.get("absolute")
+            if at is None:
+                base = finish if plan["fromEnd"] else begin
+                at = (all_day_alarm(base, plan["offset"]) if all_day
+                      else base + plan["offset"])
+            if at < lower or at >= upper:
+                continue
+            # An alarm at a fixed moment is the same one at every occurrence.
+            key = "|".join([comp.get_uid() or "", rid, str(plan["index"]), str(at)])
+            if key in keys:
+                continue
+            keys.add(key)
+            # Raises for a start no clock here can show, before it is stored.
+            alert_start(begin, all_day)
+            out.append({
+                "key": key,
+                "uid": comp.get_uid() or "",
+                "rid": rid,
+                "calendar": cal.get("name", ""),
+                "calendarUrl": cal.get("url", ""),
+                "title": comp.get_summary() or "",
+                "at": at,
+                "start": begin,
+                "allDay": all_day,
+            })
+
+    if master is not None:
+        all_day = master.get_dtstart().is_date()
+        # The window for occurrences is the alarm window pushed out by the
+        # longest lead any of this event's alarms has, so an event next week
+        # is expanded when today is when it wants to be announced.
+        plans = [] if is_off(master, me) else alarm_plans(master)
+        leads = [abs(p.get("offset", 0)) for p in plans] or [0]
+        reach = timedelta(seconds=max(leads) + 86400)
+
+        def collect(span):
+            begin = span.get_start()
+            if begin not in overrides:
+                emit(master, plans, begin, span.get_end(), all_day)
+
+        # The same cap as expand(): one object can't flood the alerts.
+        recurrences(master, start - reach, end + reach, collect)
+
+    for rid_at, comp in overrides.items():
+        if is_off(comp, me):
+            continue
+        begin, finish = span_of(parsed, comp)
+        rid = comp.get_recurrenceid()
+        emit(comp, alarm_plans(comp), begin, finish, comp.get_dtstart().is_date(),
+             rid=rid.as_ical_string() if rid is not None else str(rid_at))
+    return out
+
+
+def alert_row(row) -> dict:
+    """One recorded alert, as the panel reads it."""
+    return {
+        "key": row["key"], "uid": row["uid"], "rid": row["rid"],
+        "calendar": row["calendar"], "calendarUrl": row["calendar_url"],
+        "title": row["title"],
+        "at": local_iso(row["at"]),
+        "start": alert_start(row["start"], bool(row["all_day"])),
+        "allDay": bool(row["all_day"]),
+        "popped": bool(row["popped"]), "seen": bool(row["seen"]),
+    }
+
+
+def alert_rows(conn, limit: int = ALERT_LIST_LIMIT) -> list[dict]:
+    conn.row_factory = sqlite3.Row
+    try:
+        rows = conn.execute(
+            "SELECT * FROM alerts WHERE dismissed=0 ORDER BY at DESC LIMIT ?",
+            (limit,)).fetchall()
+    finally:
+        conn.row_factory = None
+    out = []
+    for row in rows:
+        # A time that cannot be shown must not take the list down with it.
+        try:
+            out.append(alert_row(row))
+        except (OverflowError, ValueError, OSError):
+            continue
+    return out
+
+
+def unseen_alerts(conn) -> int:
+    return conn.execute(
+        "SELECT COUNT(*) FROM alerts WHERE dismissed=0 AND seen=0").fetchone()[0]
+
+
+def alerts_due(conn, now: int | None = None) -> dict:
+    """Record every alarm whose moment has come, and say when the next is.
+
+    Called on a timer by the panel. Anything already recorded is left alone,
+    which is what keeps a reminder from being raised twice.
+    """
+    now = int(time.time()) if now is None else now
+    settings = read_settings(conn)
+    if not settings.get("alertsEnabled", True):
+        return {"ok": True, "alerts": [], "raise": [], "unseen": 0,
+                "nextAt": 0, "enabled": False}
+
+    # The line before which nothing is announced: the moment alerts were
+    # first asked for. Without it, switching them on would announce every
+    # alarm in the cache's past.
+    since = settings.get("alertsSince", 0)
+    if not since:
+        since = now
+        conn.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('alertsSince', ?)",
+                     (json.dumps(now),))
+
+    start = datetime.fromtimestamp(now, LOCAL_TZ) - timedelta(hours=ALERT_LOOKBACK_HOURS)
+    end = datetime.fromtimestamp(now, LOCAL_TZ) + timedelta(days=ALERT_HORIZON_DAYS)
+    cals = visible_calendars(conn)
+    known = {row[0] for row in conn.execute("SELECT key FROM alerts")}
+    found: list[dict] = []
+    for calendar, ics, _pending in window_rows(conn, start, end, list(cals)):
+        # Anyone who shares a calendar can put an object in it, so one that
+        # cannot be read must not take every other reminder down with it.
+        try:
+            found += alarm_firings(ics, cals.get(calendar, {}), start, end)
+        except Exception as error:
+            print(f"alerts: skipped an event: {type(error).__name__}", file=sys.stderr)
+
+    # By key: the same event can be in two of the calendars shown.
+    due = list({f["key"]: f for f in found
+                if since <= f["at"] <= now and f["key"] not in known}.values())
+    due.sort(key=lambda f: f["at"])
+    # Each event's latest alarm, in the order they fell due.
+    latest = {f["uid"]: f for f in due if now - f["at"] <= ALERT_POP_GRACE}
+    raised = sorted(latest.values(), key=lambda f: f["at"])[-ALERT_POP_LIMIT:]
+    popped = {f["uid"] for f in raised}
+    for firing in due:
+        conn.execute(
+            "INSERT OR IGNORE INTO alerts (key, uid, rid, calendar, calendar_url, title,"
+            " at, start, all_day, fired, popped, seen, dismissed)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,0,0)",
+            (firing["key"], firing["uid"], firing["rid"], firing["calendar"],
+             firing["calendarUrl"], firing["title"], firing["at"], firing["start"],
+             int(firing["allDay"]), now,
+             int(firing["uid"] in popped and now - firing["at"] <= ALERT_POP_GRACE)))
+    conn.execute("DELETE FROM alerts WHERE at < ?", (now - ALERT_KEEP_DAYS * 86400,))
+    conn.commit()
+
+    upcoming = [f["at"] for f in found if f["at"] > now]
+    rows = alert_rows(conn)
+    return {
+        "ok": True,
+        "alerts": rows,
+        # The ones to raise on the desktop now, in the order they fell due.
+        "raise": [alert_row({**f, "calendar_url": f["calendarUrl"], "all_day": f["allDay"],
+                             "popped": True, "seen": False}) for f in raised],
+        "unseen": unseen_alerts(conn),
+        "nextAt": min(upcoming) if upcoming else 0,
+        "enabled": True,
+    }
+
+
+def alerts_seen(conn) -> dict:
+    conn.execute("UPDATE alerts SET seen=1 WHERE seen=0")
+    conn.commit()
+    return {"ok": True, "alerts": alert_rows(conn), "unseen": 0}
+
+
+def alerts_clear(conn, key: str = "") -> dict:
+    if key:
+        conn.execute("UPDATE alerts SET dismissed=1 WHERE key=?", (key,))
+    else:
+        conn.execute("UPDATE alerts SET dismissed=1")
+    conn.commit()
+    return {"ok": True, "alerts": alert_rows(conn), "unseen": unseen_alerts(conn)}
+
+
 def parse_when(value: str) -> datetime:
     if len(value) == 10:
         parsed = datetime.fromisoformat(value)
@@ -2846,7 +3352,7 @@ def main(argv: list[str]) -> int:
         "events", "event", "search", "agenda", "status", "settings", "watch",
         "contacts", "contacts-sync", "contacts-forget", "places-history", "places",
         "save", "delete", "pick-file", "zones", "flush", "pending-dismiss",
-        "update-check",
+        "update-check", "alerts", "alerts-due", "alerts-seen", "alerts-clear",
     ])
     ap.add_argument("--user", default=os.environ.get("OMARCAL_USER", ""))
     ap.add_argument("--server", default=ICLOUD)
@@ -2856,6 +3362,7 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--to", dest="end", default="")
     ap.add_argument("--uid", default="")
     ap.add_argument("--rid", default="")
+    ap.add_argument("--key", default="")
     ap.add_argument("--at", default="")
     ap.add_argument("--id", type=int, default=0)
     ap.add_argument("--query", default="")
@@ -3069,6 +3576,18 @@ def dispatch(conn, args) -> dict:
         conn.execute("DELETE FROM pending WHERE id=? AND state='conflict'", (args.id,))
         conn.commit()
         return {"ok": True, **pending_status(conn)}
+
+    if args.command == "alerts":
+        return {"ok": True, "alerts": alert_rows(conn), "unseen": unseen_alerts(conn)}
+
+    if args.command == "alerts-due":
+        return alerts_due(conn)
+
+    if args.command == "alerts-seen":
+        return alerts_seen(conn)
+
+    if args.command == "alerts-clear":
+        return alerts_clear(conn, args.key)
 
     if args.command == "zones":
         return {"ok": True, "local": local_zone_name(), "zones": zone_list()}
